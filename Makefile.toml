@@ -1,0 +1,43 @@
+[env]
+TARGET_DIR = "harnessß"
+
+[tasks.afl_download]
+script = '''
+if [ ! -d AFLplusplus ]; then
+    git clone https://github.com/AFLplusplus/AFLplusplus.git
+fi  
+'''
+
+[tasks.afl_build]
+dependencies = ["afl_download"]
+script = '''
+if [ ! -d AFLplusplus ]; then
+    cd AFLplusplus
+    make
+    cp afl-fuzz ${TARGET_DIR}/runtime
+fi
+'''
+
+[tasks.compile_target]
+dependencies = ["afl_build"]
+command = "./AFLplusplus/afl-clang-fast"
+args = [
+  "./harness/target.c",
+  "-o",
+  "./harness/target"
+]
+
+[tasks.build]
+dependencies = ["compile_target"]
+command = "cargo"
+args = [
+  "build",
+  "--release"
+  # "-e",
+  # "./harness/target",
+  # "-i",
+  # "./corpus",
+  # "-t",
+  # "1000",
+  # "-d",
+]

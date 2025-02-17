@@ -1,5 +1,7 @@
 {
     "files.associations": {
-        "afl-mutations.h": "c"
+        "afl-mutations.h": "c",
+        "*.inc": "cpp",
+        "typeinfo": "cpp"
     }
 }

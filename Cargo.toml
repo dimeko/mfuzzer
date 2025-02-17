@@ -6,6 +6,9 @@ edition = "2021"
 [profile.dev]
 panic = "abort"
 
+[features]
+default = ["libafl_qemu/riscv64", "libafl_qemu/systemmode"]
+
 [profile.release]
 panic = "abort"
 lto = true
@@ -17,10 +20,10 @@ clap = { version = "4.5.18", features = ["derive"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
 nix = { version = "0.29.0", features = ["signal"] }
-libafl = "0.14.1"
-libafl_bolts = "0.14.1"
-libafl_targets = "0.14.1"
-libafl_qemu = { version = "0.14.1", features = [ "riscv64", "usermode" ], default-features = false } 
+libafl = "0.15.1"
+libafl_bolts = "0.15.1"
+libafl_targets = "0.15.1"
+libafl_qemu = { version = "0.15.1", features = [ "riscv64", "systemmode" ], default-features = false } 
 
 [build-dependencies]
-libafl_qemu_build = "0.14.1"
+libafl_qemu_build = { version = "0.15.1" }

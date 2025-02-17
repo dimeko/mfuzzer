@@ -1,43 +1,37 @@
 [env]
-TARGET_DIR = "harnessß"
+TARGET_DIR = "harness"
 
-[tasks.afl_download]
-script = '''
-if [ ! -d AFLplusplus ]; then
-    git clone https://github.com/AFLplusplus/AFLplusplus.git
-fi  
-'''
-
-[tasks.afl_build]
-dependencies = ["afl_download"]
-script = '''
-if [ ! -d AFLplusplus ]; then
-    cd AFLplusplus
-    make
-    cp afl-fuzz ${TARGET_DIR}/runtime
-fi
-'''
-
-[tasks.compile_target]
-dependencies = ["afl_build"]
-command = "./AFLplusplus/afl-clang-fast"
+[tasks.build_uboot]
+command = "make"
 args = [
-  "./harness/target.c",
-  "-o",
-  "./harness/target"
+  "-C",
+  "../u-boot",
+  # "HOSTCC=clang",
+  # "CROSS_COMPILE=riscv64-linux-gnu-"
 ]
 
-[tasks.build]
-dependencies = ["compile_target"]
+[tasks.build_fuzzer]
 command = "cargo"
 args = [
   "build",
-  "--release"
-  # "-e",
-  # "./harness/target",
-  # "-i",
-  # "./corpus",
-  # "-t",
-  # "1000",
-  # "-d",
+  # "--features",
+  # "riscv64"
+  # "--target-dir",
+  # ".",
+]
+
+[tasks.build]
+dependencies = ["build_uboot", "build_fuzzer"]
+
+[tasks.fuzz]
+command = "./target/debug/mfuzzer"
+args = [
+  # "-serial", "null",
+  "-monitor", "null",
+  "-nographic",
+  "-M",
+  "virt",
+  "-snapshot",
+  "-bios",
+  "../u-boot/u-boot","-S"
 ]

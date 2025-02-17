@@ -1,130 +1,145 @@
+use std::{env, path::PathBuf, process};
 use core::time::Duration;
-use std::{
-    path::PathBuf,
-    env,
-    process,
-};
+use libafl::state::HasExecutions;
 
-use clap::Parser;
 use libafl::{
-    corpus::{Corpus, InMemoryCorpus, OnDiskCorpus},
+    corpus::{Corpus, InMemoryOnDiskCorpus,InMemoryCorpus, OnDiskCorpus},
     events::SimpleEventManager,
-    executors::{forkserver::ForkserverExecutor, HasObservers},
-    feedback_and_fast, feedback_or,
-    feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback},
+    feedback_or, feedback_or_fast,
+    feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
-    inputs::BytesInput,
+    inputs::{BytesInput, HasTargetBytes},
     monitors::SimpleMonitor,
-    mutators::{havoc_mutations, tokens_mutations, StdScheduledMutator, Tokens},
-    observers::{CanTrack, HitcountsMapObserver, StdMapObserver, TimeObserver},
+    mutators::{havoc_mutations::havoc_mutations, scheduled::StdScheduledMutator},
+    observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
-    stages::mutational::StdMutationalStage,
+    stages::{CalibrationStage, StdMutationalStage},
     state::{HasCorpus, StdState},
-    HasMetadata,
 };
 use libafl_bolts::{
     current_nanos,
+    ownedref::OwnedMutSlice,
     rands::StdRand,
-    shmem::{ShMem, ShMemProvider, UnixShMemProvider},
-    tuples::{tuple_list, Handled, Merge},
-    AsSliceMut, Truncate,
+    tuples::tuple_list,
 };
-use nix::sys::signal::Signal;
-pub fn start() {
-    fuzz()
+
+use libafl_qemu::{
+    command::StdCommandManager,
+    // elf::EasyElf,
+    FastSnapshotManager,QemuInitError,
+    StdEmulatorDriver,
+    emu::Emulator,
+    executor::QemuExecutor,
+    modules::{EmulatorModuleTuple, utils::filters::HasAddressFilterTuples},
+    modules::edges::StdEdgeCoverageModule
+};
+
+// use libafl_qemu::func_backdoor_hook_wrapper
+
+use libafl_targets::{edges_map_mut_ptr, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
+fn get_emulator<C, ET, I, S>(
+    args: Vec<String>,
+    modules: ET,
+) -> Result<
+    Emulator<C, StdCommandManager<S>, StdEmulatorDriver, ET, I, S, FastSnapshotManager>,
+    QemuInitError,
+>
+where
+    ET: EmulatorModuleTuple<I, S> + HasAddressFilterTuples,
+    I: HasTargetBytes + Unpin,
+    S: HasExecutions + Unpin,
+{
+    // // Allow linux process address space addresses as feedback
+    // modules.allow_address_range_all(LINUX_PROCESS_ADDRESS_RANGE);
+
+    Emulator::builder()
+        .qemu_parameters(args)
+        .modules(modules)
+        .build()
 }
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "forkserver_simple",
-    about = "This is a simple example fuzzer to fuzz a executable instrumented by afl-cc.",
-    author = "tokatoka <tokazerkje@outlook.com>"
-)]
-struct Opt {
-    #[arg(
-        help = "The instrumented binary we want to fuzz",
-        name = "EXEC",
-        required = true
-    )]
-    executable: String,
-
-    #[arg(
-        help = "The directory to read initial inputs from ('seeds')",
-        name = "INPUT_DIR",
-        required = true
-    )]
-    in_dir: PathBuf,
-
-    #[arg(
-        help = "Timeout for each individual execution, in milliseconds",
-        short = 't',
-        long = "timeout",
-        default_value = "1200"
-    )]
-    timeout: u64,
-
-    #[arg(
-        help = "If not set, the child's stdout and stderror will be redirected to /dev/null",
-        short = 'd',
-        long = "debug-child",
-        default_value = "false"
-    )]
-    debug_child: bool,
-
-    #[arg(
-        help = "Arguments passed to the target",
-        name = "arguments",
-        num_args(1..),
-        allow_hyphen_values = true,
-    )]
-    arguments: Vec<String>,
-
-    #[arg(
-        help = "Signal used to stop child",
-        short = 's',
-        long = "signal",
-        value_parser = str::parse::<Signal>,
-        default_value = "SIGKILL"
-    )]
-    signal: Signal,
-}
+// const MAX_INPUT_SIZE: i32 = 50;
 pub fn fuzz() {
-    env_logger::init();
-    const MAP_SIZE: usize = 65536;
+    // Hardcoded parameters
+    let timeout = Duration::from_secs(1);
+    let corpus_dirs = [PathBuf::from("./corpus")];
+    let objective_dir = PathBuf::from("./crashes");
+    println!("corpus_dirs: {:?}", corpus_dirs);
+    println!("objective_dir: {:?}", objective_dir);
 
-    let _curr_dir = env::current_dir().unwrap();
-    println!("Current directory: {:?}", _curr_dir);
 
-    let opt = Opt::parse();
-    println!("Executable: {}", opt.executable);
-    println!("Input Directory: {:?}", opt.in_dir);
-    println!("Timeout: {}", opt.timeout);
-    println!("Debug Child: {}", opt.debug_child);
-    println!("Arguments: {:?}", opt.arguments);
-    println!("Signal: {:?}", opt.signal);
+    // let mut elf_buffer = Vec::new();
+    // let elf = EasyElf::from_file(
+    //     env::var("KERNEL").expect("KERNEL env not set"),
+    //     &mut elf_buffer,
+    // )
+    // .unwrap();
 
-    let corpus_dirs: Vec<PathBuf> = [opt.in_dir].to_vec();
-    println!("Corpus dir: {}", corpus_dirs[0].display());
-
-    // The unix shmem provider supported by AFL++ for shared memory
-    let mut shmem_provider = UnixShMemProvider::new().unwrap();
-
-    // The coverage map shared between observer and executor
-    let mut shmem = shmem_provider.new_shmem(MAP_SIZE).unwrap();
-
-    // let the forkserver know the shmid
-    shmem.write_to_env("__AFL_SHM_ID").unwrap();
-    let shmem_buf = shmem.as_slice_mut();
-
-    // Create an observation channel using the signals map
-    let edges_observer = unsafe {
-        HitcountsMapObserver::new(StdMapObserver::new("shared_mem", shmem_buf)).track_indices()
-    };
     let args: Vec<String> = env::args().collect();
+
+    let mut edges_observer = unsafe {
+        HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
+            "edges",
+            OwnedMutSlice::from_raw_parts_mut(edges_map_mut_ptr(), EDGES_MAP_DEFAULT_SIZE),
+            &raw mut MAX_EDGES_FOUND,
+        ))
+        .track_indices()
+    };
+            // Choose modules to use
+    let modules = tuple_list!(StdEdgeCoverageModule::builder()
+        .map_observer(edges_observer.as_mut())
+        .build().expect("Could not create modules"));
+
+    // let emu = Emulator::<_, StdCommandManager<_>, StdEmulatorDriver, (), _, _, FastSnapshotManager>::builder().qemu_parameters(args)
+    //     .modules(modules)
+    //     .build()?;
+    let emu = get_emulator(args, modules).expect("Could not create emulator");
+    let devices = emu.list_devices();
+        println!("Devices = {:?}", devices);
+
+        // The wrapped harness function, calling out to the LLVM-style harness
+    let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>,
+                        state: &mut _,
+                        input: &BytesInput| unsafe {
+        emulator.run(state, input).unwrap().try_into().unwrap()
+    };
 
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
+    // // Initialize QEMU Emulator
+    // let emu = Emulator::builder()
+    //     .qemu_parameters(args)
+    //     .prepend_module(
+    //         StdEdgeCoverageModule::builder()
+    //             .map_observer(edges_observer.as_mut())
+    //             .build()?,
+    //     )
+    //     .build()?;
+
+    // Set breakpoints of interest with corresponding commands.
+    // emu.add_breakpoint(
+    //     Breakpoint::with_command(
+    //         main_addr,
+    //         StartCommand::new(QemuMemoryChunk::phys(
+    //             input_addr,
+    //             { MAX_INPUT_SIZE } as GuestReg,
+    //             None,
+    //         ))
+    //         .into(),
+    //         true,
+    //     ),
+    //     true,
+    // );
+    // emu.add_breakpoint(
+    //     Breakpoint::with_command(
+    //         breakpoint,
+    //         EndCommand::new(Some(ExitKind::Ok)).into(),
+    //         false,
+    //     ),
+    //     true,
+    // );
+    // Feedback to rate the interestingness of an input
+    // This one is composed by two Feedbacks in OR
     let mut feedback = feedback_or!(
         // New maximization map feedback linked to the edges observer and the feedback state
         MaxMapFeedback::new(&edges_observer),
@@ -132,91 +147,72 @@ pub fn fuzz() {
         TimeFeedback::new(&time_observer)
     );
 
-        // A feedback to choose if an input is a solution or not
-    // We want to do the same crash deduplication that AFL does
-    let mut objective = feedback_and_fast!(
-        // Must be a crash
-        CrashFeedback::new(),
-        // Take it only if trigger new coverage over crashes
-        // Uses `with_name` to create a different history from the `MaxMapFeedback` in `feedback` above
-        MaxMapFeedback::with_name("mapfeedback_metadata_objective", &edges_observer)
-    );
+    // A feedback to choose if an input is a solution or not
+    let mut objective = feedback_or_fast!(CrashFeedback::new(), TimeoutFeedback::new());
 
-    // create a State from scratch
+    // If not restarting, create a State from scratch
     let mut state = StdState::new(
-        // RNG
-        StdRand::with_seed(current_nanos()),
-        // Corpus that will be evolved, we keep it in memory for performance
-        InMemoryCorpus::<BytesInput>::new(),
-        // Corpus in which we store solutions (crashes in this example),
-        // on disk so the user can get them after stopping the fuzzer
-        OnDiskCorpus::new(PathBuf::from("./crashes")).unwrap(),
-        // States of the feedbacks.
-        // The feedbacks can report the data that should persist in the State.
-        &mut feedback,
-        // Same for objective feedbacks
-        &mut objective,
-    )
-    .unwrap();
-    let monitor = SimpleMonitor::new(|s| println!("{s}"));
-        // The event manager handle the various events generated during the fuzzing loop
-    // such as the notification of the addition of a new item to the corpus
-    let mut mgr = SimpleEventManager::new(monitor);
-    
+            // RNG
+            StdRand::with_seed(current_nanos()),
+            // Corpus that will be evolved, we keep it in memory for performance
+            InMemoryOnDiskCorpus::new("corpus_gen").expect("Shiet not corpus_gen"),
+            // Corpus in which we store solutions (crashes in this example),
+            // on disk so the user can get them after stopping the fuzzer
+            OnDiskCorpus::new(objective_dir.clone()).unwrap(),
+            // States of the feedbacks.
+            // The feedbacks can report the data that should persist in the State.
+            &mut feedback,
+            // Same for objective feedbacks
+            &mut objective,
+        )
+        .unwrap();
+
     // A minimization+queue policy to get testcasess from the corpus
-    let scheduler = IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
+    let scheduler =
+        IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
 
     // A fuzzer with feedbacks and a corpus scheduler
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
-    // If we should debug the child
-    let debug_child = opt.debug_child;
+    // Setup an havoc mutator with a mutational stage
+    let mutator = StdScheduledMutator::new(havoc_mutations());
+    let calibration_feedback = MaxMapFeedback::new(&edges_observer);
+    let mut stages = tuple_list!(
+        StdMutationalStage::new(mutator),
+        CalibrationStage::new(&calibration_feedback)
+    );
+    println!("Initializing monitor");
 
-    // Create the executor for the forkserver
-    let args = opt.arguments;
+    let monitor = SimpleMonitor::new(|s| println!("{s}"));
 
-    let observer_ref = edges_observer.handle();
+    let mut mgr = SimpleEventManager::new(monitor);
 
-    let mut tokens = Tokens::new();
-    let mut executor = ForkserverExecutor::builder()
-        .program(opt.executable)
-        .debug_child(debug_child)
-        .shmem_provider(&mut shmem_provider)
-        .autotokens(&mut tokens)
-        .parse_afl_cmdline(args)
-        .coverage_map_size(MAP_SIZE)
-        .timeout(Duration::from_millis(opt.timeout))
-        .kill_signal(opt.signal)
-        .build(tuple_list!(time_observer, edges_observer))
-        .unwrap();
+    // Create a QEMU in-process executor
+    let mut executor = QemuExecutor::new(
+        emu,
+        &mut harness,
+        tuple_list!(edges_observer, time_observer),
+        &mut fuzzer,
+        &mut state,
+        &mut mgr,
+        timeout,
+    )
+    .expect("Failed to create QemuExecutor");
 
-    if let Some(dynamic_map_size) = executor.coverage_map_size() {
-        executor.observers_mut()[&observer_ref]
-            .as_mut()
-            .truncate(dynamic_map_size);
-    }
+    // Instead of calling the timeout handler and restart the process, trigger a breakpoint ASAP
+    executor.break_on_timeout();
 
-    // In case the corpus is empty (on first run), reset
     if state.must_load_initial_inputs() {
         state
             .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &corpus_dirs)
-            .unwrap_or_else(|err| {
-                panic!(
-                    "Failed to load initial corpus at {:?}: {:?}",
-                    &corpus_dirs, err
-                )
+            .unwrap_or_else(|_| {
+                println!("Failed to load initial corpus at {:?}", &corpus_dirs);
+                process::exit(0);
             });
         println!("We imported {} inputs from disk.", state.corpus().count());
     }
 
-    state.add_metadata(tokens);
-
-    // Setup a mutational stage with a basic bytes mutator
-    let mutator =
-        StdScheduledMutator::with_max_stack_pow(havoc_mutations().merge(tokens_mutations()), 6);
-    let mut stages = tuple_list!(StdMutationalStage::new(mutator));
-
     fuzzer
         .fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)
-        .expect("Error in the fuzzing loop");
+        .expect("Oh shit");
 }

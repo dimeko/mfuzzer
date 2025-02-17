@@ -1,7 +1,0 @@
-# environment variables:
-AFL_CUSTOM_INFO_PROGRAM=./harness/afltarget
-AFL_CUSTOM_INFO_PROGRAM_ARGV=@@
-AFL_CUSTOM_INFO_OUT=AflResult/output/default
-AFL_USE_ASAN=1
-# command line:
-'./AFLplusplus/afl-fuzz' '-i' 'AflResult/corpus' '-o' 'AflResult/output' '-t' '200' '--' './harness/afltarget' '@@'

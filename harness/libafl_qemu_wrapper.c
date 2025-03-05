@@ -1,5 +1,5 @@
 #include <fdtdec.h> // this is a dependency taken from inside uboot that defines many std funcionality
-#include <target/debug/include/libafl_qemu.h> // this line is going to be replaced
+#include <../../mfuzzer/target/debug/include/libafl_qemu.h> // this line is going to be replaced
 #include <libafl_qemu_wrapper.h>
 
 int LIBAFL_FUZZ_INPUT_INTERNAL_COUNTER = 0;

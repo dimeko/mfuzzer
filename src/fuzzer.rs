@@ -4,7 +4,8 @@ use libafl::state::HasExecutions;
 
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus,InMemoryCorpus, OnDiskCorpus},
-    events::SimpleEventManager,
+    events::{SimpleEventManager},
+    executors::ExitKind,
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
@@ -24,14 +25,13 @@ use libafl_bolts::{
 };
 
 use libafl_qemu::{
-    command::StdCommandManager,
-    // elf::EasyElf,
-    FastSnapshotManager,QemuInitError,
-    StdEmulatorDriver,
+    breakpoint::Breakpoint,
+    elf::EasyElf, GuestPhysAddr,
+    command::{StdCommandManager, EndCommand},
     emu::Emulator,
     executor::QemuExecutor,
-    modules::{EmulatorModuleTuple, utils::filters::HasAddressFilterTuples},
-    modules::edges::StdEdgeCoverageModule
+    modules::{edges::StdEdgeCoverageModule, utils::filters::HasAddressFilterTuples, EmulatorModuleTuple},
+    EmulatorDriverResult, FastSnapshotManager, QemuInitError, StdEmulatorDriver
 };
 
 // use libafl_qemu::func_backdoor_hook_wrapper
@@ -66,13 +66,20 @@ pub fn fuzz() {
     println!("corpus_dirs: {:?}", corpus_dirs);
     println!("objective_dir: {:?}", objective_dir);
 
-
     // let mut elf_buffer = Vec::new();
     // let elf = EasyElf::from_file(
     //     env::var("KERNEL").expect("KERNEL env not set"),
     //     &mut elf_buffer,
     // )
     // .unwrap();
+
+    // let exit_breakpoint = elf
+    //     .resolve_symbol(
+    //         &env::var("LIBAFL_EXIT_BREAKPOINT").unwrap_or_else(|_| "LIBAFL_EXIT_BREAKPOINT".to_owned()),
+    //         0,
+    //     )
+    //     .expect("Symbol or env LIBAFL_EXIT_BREAKPOINT not found") as GuestPhysAddr;
+    // println!("LIBAFL_EXIT_BREAKPOINT @ {exit_breakpoint:#x}");
 
     let args: Vec<String> = env::args().collect();
 
@@ -106,6 +113,14 @@ pub fn fuzz() {
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
+    // emu.add_breakpoint(
+    //     Breakpoint::with_command(
+    //         exit_breakpoint,
+    //         EndCommand::new(Some(ExitKind::Ok)).into(),
+    //         false,
+    //     ),
+    //     true,
+    // );
     // // Initialize QEMU Emulator
     // let emu = Emulator::builder()
     //     .qemu_parameters(args)

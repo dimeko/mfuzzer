@@ -1,1 +1,5 @@
 /target
+./corpus_gen
+./crashes
+./crashes_for_every_input_sinks_to_panic
+./crashes_for_every_unknown_cmd

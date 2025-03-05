@@ -1,13 +1,22 @@
 [env]
 TARGET_DIR = "harness"
+UBOOT = "../u-boot/u-boot"
+
+[tasks.patch_uboot]
+command = "python3"
+args = [
+  "patch_uboot.py",
+]
 
 [tasks.build_uboot]
+# dependencies = ["patch_uboot"]
 command = "make"
 args = [
   "-C",
   "../u-boot",
-  # "HOSTCC=clang",
-  # "CROSS_COMPILE=riscv64-linux-gnu-"
+  "HOSTCC=clang",
+  "CROSS_COMPILE=riscv64-linux-gnu-",
+  "CC=clang"
 ]
 
 [tasks.build_fuzzer]

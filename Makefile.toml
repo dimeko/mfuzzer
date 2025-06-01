@@ -14,9 +14,9 @@ command = "make"
 args = [
   "-C",
   "../u-boot",
-  "HOSTCC=clang",
+  "HOSTCC=clang-18",
   "CROSS_COMPILE=riscv64-linux-gnu-",
-  "CC=clang"
+  "CC=clang-18"
 ]
 
 [tasks.build_fuzzer]

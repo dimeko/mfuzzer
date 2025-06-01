@@ -1,5 +1,6 @@
 use std::{env, path::PathBuf, process};
 use core::time::Duration;
+use libafl::mutators::HavocScheduledMutator;
 use libafl::state::HasExecutions;
 
 use libafl::{
@@ -11,7 +12,7 @@ use libafl::{
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     monitors::SimpleMonitor,
-    mutators::{havoc_mutations::havoc_mutations, scheduled::StdScheduledMutator},
+    mutators::{havoc_mutations::havoc_mutations},
     observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::{CalibrationStage, StdMutationalStage},
@@ -24,13 +25,14 @@ use libafl_bolts::{
     tuples::tuple_list,
 };
 
+use libafl_qemu::modules::utils::filters::{HasAddressFilter, HasAddressFilterTuple};
 use libafl_qemu::{
     breakpoint::Breakpoint,
     elf::EasyElf, GuestPhysAddr,
     command::{StdCommandManager, EndCommand},
     emu::Emulator,
     executor::QemuExecutor,
-    modules::{edges::StdEdgeCoverageModule, utils::filters::HasAddressFilterTuples, EmulatorModuleTuple},
+    modules::{edges::StdEdgeCoverageModule, EmulatorModuleTuple},
     EmulatorDriverResult, FastSnapshotManager, QemuInitError, StdEmulatorDriver
 };
 
@@ -45,7 +47,7 @@ fn get_emulator<C, ET, I, S>(
     QemuInitError,
 >
 where
-    ET: EmulatorModuleTuple<I, S> + HasAddressFilterTuples,
+    ET: EmulatorModuleTuple<I, S> + HasAddressFilterTuple,
     I: HasTargetBytes + Unpin,
     S: HasExecutions + Unpin,
 {
@@ -190,7 +192,7 @@ pub fn fuzz() {
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
     // Setup an havoc mutator with a mutational stage
-    let mutator = StdScheduledMutator::new(havoc_mutations());
+        let mutator = HavocScheduledMutator::new(havoc_mutations());
     let calibration_feedback = MaxMapFeedback::new(&edges_observer);
     let mut stages = tuple_list!(
         StdMutationalStage::new(mutator),

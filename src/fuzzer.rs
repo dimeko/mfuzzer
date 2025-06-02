@@ -1,6 +1,9 @@
 use std::{env, path::PathBuf, process};
 use core::time::Duration;
-use libafl::mutators::HavocScheduledMutator;
+use libafl::executors::ShadowExecutor;
+use libafl::inputs::ResizableMutator;
+use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
+use libafl::stages::ShadowTracingStage;
 use libafl::state::HasExecutions;
 
 use libafl::{
@@ -26,6 +29,7 @@ use libafl_bolts::{
 };
 
 use libafl_qemu::modules::utils::filters::{HasAddressFilter, HasAddressFilterTuple};
+use libafl_qemu::modules::CmpLogModule;
 use libafl_qemu::{
     breakpoint::Breakpoint,
     elf::EasyElf, GuestPhysAddr,
@@ -38,7 +42,7 @@ use libafl_qemu::{
 
 // use libafl_qemu::func_backdoor_hook_wrapper
 
-use libafl_targets::{edges_map_mut_ptr, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
+use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
 fn get_emulator<C, ET, I, S>(
     args: Vec<String>,
     modules: ET,
@@ -96,7 +100,9 @@ pub fn fuzz() {
             // Choose modules to use
     let modules = tuple_list!(StdEdgeCoverageModule::builder()
         .map_observer(edges_observer.as_mut())
-        .build().expect("Could not create modules"));
+        .build().expect("Could not create modules"),
+        CmpLogModule::default(),
+    );
 
     // let emu = Emulator::<_, StdCommandManager<_>, StdEmulatorDriver, (), _, _, FastSnapshotManager>::builder().qemu_parameters(args)
     //     .modules(modules)
@@ -109,7 +115,14 @@ pub fn fuzz() {
     let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>,
                         state: &mut _,
                         input: &BytesInput| unsafe {
-        emulator.run(state, input).unwrap().try_into().unwrap()
+        // println!("input: {:?}", input);
+
+        // let mut _in = input.as_ref();
+        // _in.as_mut_ptr();
+        let mut new_byte_in = input.clone();
+        new_byte_in.extend([13].iter());
+        // _in.extend([13].iter());
+        emulator.run(state, &new_byte_in).unwrap().try_into().unwrap()
     };
 
     // Create an observation channel to keep track of the execution time
@@ -161,11 +174,12 @@ pub fn fuzz() {
         // New maximization map feedback linked to the edges observer and the feedback state
         MaxMapFeedback::new(&edges_observer),
         // Time feedback, this one does not need a feedback state
-        TimeFeedback::new(&time_observer)
+        TimeFeedback::new(&time_observer),
+        TimeoutFeedback::new()
     );
 
     // A feedback to choose if an input is a solution or not
-    let mut objective = feedback_or_fast!(CrashFeedback::new(), TimeoutFeedback::new());
+    let mut objective = feedback_or_fast!(CrashFeedback::new());
 
     // If not restarting, create a State from scratch
     let mut state = StdState::new(
@@ -192,11 +206,19 @@ pub fn fuzz() {
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
     // Setup an havoc mutator with a mutational stage
-        let mutator = HavocScheduledMutator::new(havoc_mutations());
+    let mutator = HavocScheduledMutator::new(havoc_mutations());
+    let i2s = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
+        I2SRandReplaceBinonly::new()
+    )));    let cmplog_observer = CmpLogObserver::new("cmplog", true);
+    let tracing = ShadowTracingStage::new();
+
     let calibration_feedback = MaxMapFeedback::new(&edges_observer);
     let mut stages = tuple_list!(
+        CalibrationStage::new(&calibration_feedback),
+        tracing,
+        // StdMutationalStage::new(token_mutator)
+        i2s,
         StdMutationalStage::new(mutator),
-        CalibrationStage::new(&calibration_feedback)
     );
     println!("Initializing monitor");
 
@@ -216,8 +238,11 @@ pub fn fuzz() {
     )
     .expect("Failed to create QemuExecutor");
 
+executor.break_on_timeout();
+    // let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
+    let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
+
     // Instead of calling the timeout handler and restart the process, trigger a breakpoint ASAP
-    executor.break_on_timeout();
 
     if state.must_load_initial_inputs() {
         state

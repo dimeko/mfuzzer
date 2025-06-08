@@ -209,7 +209,9 @@ pub fn fuzz() {
     let mutator = HavocScheduledMutator::new(havoc_mutations());
     let i2s = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
         I2SRandReplaceBinonly::new()
-    )));    let cmplog_observer = CmpLogObserver::new("cmplog", true);
+    )));
+
+    let cmplog_observer = CmpLogObserver::new("cmplog", true);
     let tracing = ShadowTracingStage::new();
 
     let calibration_feedback = MaxMapFeedback::new(&edges_observer);

@@ -5,3 +5,6 @@ crashes_for_every_input_sinks_to_panic
 crashes_for_every_unknown_cmd
 venv
 .vscode/
+./kasan.c
+notes.md
+kasan.c

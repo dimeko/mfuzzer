@@ -21,6 +21,8 @@ use libafl::{
     stages::{CalibrationStage, StdMutationalStage},
     state::{HasCorpus, StdState},
 };
+use libafl_bolts::os::unix_signals::Signal;
+use libafl_bolts::AsSlice;
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
@@ -28,8 +30,10 @@ use libafl_bolts::{
     tuples::tuple_list,
 };
 
+use libafl_qemu::command::StartCommand;
 use libafl_qemu::modules::utils::filters::{HasAddressFilter, HasAddressFilterTuple};
 use libafl_qemu::modules::CmpLogModule;
+use libafl_qemu::{ArchExtras, GuestReg, QemuExitReason, QemuMemoryChunk, QemuShutdownCause, Regs};
 use libafl_qemu::{
     breakpoint::Breakpoint,
     elf::EasyElf, GuestPhysAddr,
@@ -41,7 +45,7 @@ use libafl_qemu::{
 };
 
 // use libafl_qemu::func_backdoor_hook_wrapper
-
+const MAX_INPUT_SIZE: usize = 2048;
 use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
 fn get_emulator<C, ET, I, S>(
     args: Vec<String>,
@@ -72,22 +76,57 @@ pub fn fuzz() {
     println!("corpus_dirs: {:?}", corpus_dirs);
     println!("objective_dir: {:?}", objective_dir);
 
-    // let mut elf_buffer = Vec::new();
-    // let elf = EasyElf::from_file(
-    //     env::var("KERNEL").expect("KERNEL env not set"),
-    //     &mut elf_buffer,
-    // )
-    // .unwrap();
+    let mut elf_buffer = Vec::new();
+    let elf = EasyElf::from_file(
+        env::var("KERNEL").expect("KERNEL env not set"),
+        &mut elf_buffer,
+    )
+    .unwrap();
 
-    // let exit_breakpoint = elf
+    let cli_loop_breakpoint = elf
+        .resolve_symbol(
+            &env::var("cli_loop").unwrap_or_else(|_| "cli_loop".to_owned()),
+            0,
+        )
+        .expect("Symbol or env cli_loop not found") as GuestPhysAddr;
+    println!("cli_loop @ {cli_loop_breakpoint:#x}");
+
+    // let libafl_input_breakpoint = elf
     //     .resolve_symbol(
-    //         &env::var("LIBAFL_EXIT_BREAKPOINT").unwrap_or_else(|_| "LIBAFL_EXIT_BREAKPOINT".to_owned()),
+    //         &env::var("LIBAFL_FUZZ_INPUT_INTERNAL").unwrap_or_else(|_| "LIBAFL_FUZZ_INPUT_INTERNAL".to_owned()),
     //         0,
     //     )
-    //     .expect("Symbol or env LIBAFL_EXIT_BREAKPOINT not found") as GuestPhysAddr;
-    // println!("LIBAFL_EXIT_BREAKPOINT @ {exit_breakpoint:#x}");
+    //     .expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found") as GuestPhysAddr;
+    // println!("LIBAFL_FUZZ_INPUT_INTERNAL @ {libafl_input_breakpoint:#x}");
 
     let args: Vec<String> = env::args().collect();
+
+    // let do_bootm_breakpoint = elf
+    //     .resolve_symbol(
+    //         &env::var("do_bootm").unwrap_or_else(|_| "do_bootm".to_owned()),
+    //         0,
+    //     )
+    //     .expect("Symbol or env do_bootm not found") as GuestPhysAddr;
+    // println!("do_bootm @ {do_bootm_breakpoint:#x}");
+    
+    let kasan_bug_report_breakpoint = elf
+        .resolve_symbol(
+            &env::var("kasan_bug_report").unwrap_or_else(|_| "kasan_bug_report".to_owned()),
+            0,
+        )
+        .expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
+    println!("kasan_bug_report @ {kasan_bug_report_breakpoint:#x}");
+
+    // let libafl_manual_breakpoint_breakpoint = elf
+    //     .resolve_symbol(
+    //         &env::var("libafl_manual_breakpoint").unwrap_or_else(|_| "libafl_manual_breakpoint".to_owned()),
+    //         0,
+    //     )
+    //     .expect("Symbol or env libafl_manual_breakpoint not found") as GuestPhysAddr;
+    // println!("libafl_manual_breakpoint @ {libafl_manual_breakpoint_breakpoint:#x}");
+
+    let args: Vec<String> = env::args().collect();
+
 
     let mut edges_observer = unsafe {
         HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
@@ -119,18 +158,67 @@ pub fn fuzz() {
 
         // let mut _in = input.as_ref();
         // _in.as_mut_ptr();
-        let mut new_byte_in = input.clone();
-        new_byte_in.extend([13].iter());
+        let new_byte_in = input.clone();
+        // new_byte_in.extend([13].iter());
         // _in.extend([13].iter());
         emulator.run(state, &new_byte_in).unwrap().try_into().unwrap()
     };
+
+    // let mut harness =
+    //     |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut _, input: &BytesInput| {
+    //         let qemu = emulator.qemu();
+    //         let mut new_byte_in = input.clone();
+    //         new_byte_in.extend([13].iter());
+    //         let target = new_byte_in.target_bytes();
+    //         let mut buf = target.as_slice();
+    //         let mut len = buf.len();
+    //         if len > MAX_INPUT_SIZE {
+    //             buf = &buf[0..MAX_INPUT_SIZE];
+    //             len = MAX_INPUT_SIZE;
+    //         }
+    //         let len = len as GuestReg;
+    //         unsafe {
+    //             qemu.write_mem(libafl_input_breakpoint, buf).unwrap();
+    //             // qemu.write_reg(Regs::Pc, do_bootm_breakpoint).unwrap();
+    //             // qemu.write_reg(Regs::Sp, stack_ptr).unwrap();
+    //             // qemu.write_return_address(ret_addr).unwrap();
+    //             // qemu.write_function_argument(0, input_addr).unwrap();
+    //             // qemu.write_function_argument(1, len).unwrap();
+
+    //             match qemu.run() {
+    //                 Ok(QemuExitReason::Breakpoint(_)) => {}
+    //                 Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
+    //                     Signal::SigInterrupt,
+    //                 ))) => process::exit(0),
+    //                 Ok(QemuExitReason::Crash) => {
+    //                     println!("Crash crashed!");
+    //                 },
+    //                 Ok(QemuExitReason::SyncExit) => {
+    //                     println!("SyncExit crashed!");
+    //                 },
+    //                 Ok(QemuExitReason::Timeout) => {
+    //                     println!("Timeout crashed!");
+    //                 },
+    //                 Err(_e) => {
+    //                     panic!("QEMU unexpected error: {:?}", _e)
+    //                 },
+    //                 _ => {
+    //                     println!("something not caught");
+    //                 } 
+    //                 // _ => panic!("Unexpected QEMU exit."),
+    //             }
+
+    //         }
+
+    //         ExitKind::Ok
+    //     };
 
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
     // emu.add_breakpoint(
     //     Breakpoint::with_command(
-    //         exit_breakpoint,
+    //         cli_loop_breakpoint,
     //         EndCommand::new(Some(ExitKind::Ok)).into(),
     //         false,
     //     ),
@@ -145,24 +233,34 @@ pub fn fuzz() {
     //             .build()?,
     //     )
     //     .build()?;
+    let dt_load_address: u64 = 0x83000000;
+    // let kernel_address: u64 = 0x83008000;
+    emu.add_breakpoint(
+        Breakpoint::with_command(
+            cli_loop_breakpoint,
+            StartCommand::new(QemuMemoryChunk::phys(
+                dt_load_address,
+                { MAX_INPUT_SIZE } as GuestReg,
+                None,
+            ))
+            .into(),
+            true,
+        ),
+        true,
+    );
 
-    // Set breakpoints of interest with corresponding commands.
+    emu.add_breakpoint(
+        Breakpoint::with_command(
+            kasan_bug_report_breakpoint,
+            EndCommand::new(Some(ExitKind::Crash)).into(),
+            false,
+        ),
+        true,
+    );
+
     // emu.add_breakpoint(
     //     Breakpoint::with_command(
-    //         main_addr,
-    //         StartCommand::new(QemuMemoryChunk::phys(
-    //             input_addr,
-    //             { MAX_INPUT_SIZE } as GuestReg,
-    //             None,
-    //         ))
-    //         .into(),
-    //         true,
-    //     ),
-    //     true,
-    // );
-    // emu.add_breakpoint(
-    //     Breakpoint::with_command(
-    //         breakpoint,
+    //         libafl_manual_breakpoint_breakpoint,
     //         EndCommand::new(Some(ExitKind::Ok)).into(),
     //         false,
     //     ),

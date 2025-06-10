@@ -42,5 +42,5 @@ args = [
   "virt",
   "-snapshot",
   "-bios",
-  "../u-boot/u-boot","-S"
+  "../u-boot/u-boot","-s", "-S"
 ]

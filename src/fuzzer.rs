@@ -1,3 +1,6 @@
+use std::fs::File;
+use rand::{Rng};
+use std::io::{BufReader, Read};
 use std::{env, path::PathBuf, process};
 use core::time::Duration;
 use libafl::executors::ShadowExecutor;
@@ -22,7 +25,7 @@ use libafl::{
     state::{HasCorpus, StdState},
 };
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::AsSlice;
+use libafl_bolts::{AsSlice, HasLen};
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
@@ -30,10 +33,10 @@ use libafl_bolts::{
     tuples::tuple_list,
 };
 
-use libafl_qemu::command::StartCommand;
+use libafl_qemu::command::{InputCommand, StartCommand};
 use libafl_qemu::modules::utils::filters::{HasAddressFilter, HasAddressFilterTuple};
 use libafl_qemu::modules::CmpLogModule;
-use libafl_qemu::{ArchExtras, GuestReg, QemuExitReason, QemuMemoryChunk, QemuShutdownCause, Regs};
+use libafl_qemu::{ArchExtras, GuestAddr, GuestReg, MmapPerms, QemuExitReason, QemuMemoryChunk, QemuShutdownCause, Regs};
 use libafl_qemu::{
     breakpoint::Breakpoint,
     elf::EasyElf, GuestPhysAddr,
@@ -45,7 +48,9 @@ use libafl_qemu::{
 };
 
 // use libafl_qemu::func_backdoor_hook_wrapper
-const MAX_INPUT_SIZE: usize = 2048;
+const MAX_INPUT_SIZE: usize = 1024 * 1024 * 1024 * 10;
+const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
+
 use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
 fn get_emulator<C, ET, I, S>(
     args: Vec<String>,
@@ -71,11 +76,11 @@ where
 pub fn fuzz() {
     // Hardcoded parameters
     let timeout = Duration::from_secs(1);
-    let corpus_dirs = [PathBuf::from("./corpus")];
+    let corpus_dirs = [PathBuf::from("./booti_corpus")];
     let objective_dir = PathBuf::from("./crashes");
     println!("corpus_dirs: {:?}", corpus_dirs);
     println!("objective_dir: {:?}", objective_dir);
-
+    println!("MAX_INPUT_SIZE: {:?}", MAX_INPUT_SIZE);
     let mut elf_buffer = Vec::new();
     let elf = EasyElf::from_file(
         env::var("KERNEL").expect("KERNEL env not set"),
@@ -83,13 +88,13 @@ pub fn fuzz() {
     )
     .unwrap();
 
-    let cli_loop_breakpoint = elf
+    let do_bootm_breakpoint = elf
         .resolve_symbol(
-            &env::var("cli_loop").unwrap_or_else(|_| "cli_loop".to_owned()),
+            &env::var("do_bootm").unwrap_or_else(|_| "do_bootm".to_owned()),
             0,
         )
-        .expect("Symbol or env cli_loop not found") as GuestPhysAddr;
-    println!("cli_loop @ {cli_loop_breakpoint:#x}");
+        .expect("Symbol or env do_bootm not found") as GuestPhysAddr;
+    println!("do_bootm @ {do_bootm_breakpoint:#x}");
 
     // let libafl_input_breakpoint = elf
     //     .resolve_symbol(
@@ -99,7 +104,7 @@ pub fn fuzz() {
     //     .expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found") as GuestPhysAddr;
     // println!("LIBAFL_FUZZ_INPUT_INTERNAL @ {libafl_input_breakpoint:#x}");
 
-    let args: Vec<String> = env::args().collect();
+    // let args: Vec<String> = env::args().collect();
 
     // let do_bootm_breakpoint = elf
     //     .resolve_symbol(
@@ -149,76 +154,125 @@ pub fn fuzz() {
     let emu = get_emulator(args, modules).expect("Could not create emulator");
     let devices = emu.list_devices();
         println!("Devices = {:?}", devices);
+    let qemu = emu.qemu();
+    qemu.set_breakpoint(do_bootm_breakpoint);
+    unsafe {
+        match qemu.run() {
+            Ok(QemuExitReason::Breakpoint(addr)) => {
+                println!("Breakpoint hit: {:?}", addr);
+            }
+            _ => panic!("Unexpected QEMU exit."),
+        }
+    }
+    qemu.remove_breakpoint(do_bootm_breakpoint);
+    // qemu.entry_break();
+
+    let pc: GuestReg = qemu.read_reg(Regs::Pc).unwrap();
+    log::info!("Break at {pc:#x}");
+
+    let ret_addr: GuestAddr = qemu.read_return_address().unwrap();
+    log::info!("Return address = {ret_addr:#x}");
+
+    qemu.set_breakpoint(ret_addr);
+    qemu.set_breakpoint(kasan_bug_report_breakpoint);
+
+    let ftbfs = File::open("./linux/fitinit.itb").unwrap();
+
+    let mut buff: Vec<u8> = Vec::new();
+
+    let mut buf_reads = BufReader::new(ftbfs);
+    buf_reads.read_to_end(&mut buff).unwrap();
+
+    qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, buff.as_slice()).unwrap();
+
+    // let input_addr = qemu
+    //     .map_private(0, MAX_INPUT_SIZE, MmapPerms::ReadWrite)
+    //     .unwrap();
+    // log::info!("Placing input at {input_addr:#x}");
+
+    // qemu.
+
+    // let stack_ptr: GuestAddr = qemu.read_reg(Regs::Sp).unwrap();
 
         // The wrapped harness function, calling out to the LLVM-style harness
-    let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>,
-                        state: &mut _,
-                        input: &BytesInput| unsafe {
-        // println!("input: {:?}", input);
+    // let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>,
+    //                     state: &mut _,
+    //                     input: &BytesInput| unsafe {
+    //     // println!("input: {:?}", input);
 
-        // let mut _in = input.as_ref();
-        // _in.as_mut_ptr();
-        let new_byte_in = input.clone();
-        // new_byte_in.extend([13].iter());
-        // _in.extend([13].iter());
-        emulator.run(state, &new_byte_in).unwrap().try_into().unwrap()
-    };
+    //     // let mut _in = input.as_ref();
+    //     // _in.as_mut_ptr();
+    //     let new_byte_in = input.clone();
+    //     // new_byte_in.extend([13].iter());
+    //     // _in.extend([13].iter());
+    //     emulator.run(state, &new_byte_in).unwrap().try_into().unwrap()
+    // };
+    let snap = qemu.create_fast_snapshot(true);
 
-    // let mut harness =
-    //     |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut _, input: &BytesInput| {
-    //         let qemu = emulator.qemu();
-    //         let mut new_byte_in = input.clone();
-    //         new_byte_in.extend([13].iter());
-    //         let target = new_byte_in.target_bytes();
-    //         let mut buf = target.as_slice();
-    //         let mut len = buf.len();
-    //         if len > MAX_INPUT_SIZE {
-    //             buf = &buf[0..MAX_INPUT_SIZE];
-    //             len = MAX_INPUT_SIZE;
-    //         }
-    //         let len = len as GuestReg;
-    //         unsafe {
-    //             qemu.write_mem(libafl_input_breakpoint, buf).unwrap();
-    //             // qemu.write_reg(Regs::Pc, do_bootm_breakpoint).unwrap();
-    //             // qemu.write_reg(Regs::Sp, stack_ptr).unwrap();
-    //             // qemu.write_return_address(ret_addr).unwrap();
-    //             // qemu.write_function_argument(0, input_addr).unwrap();
-    //             // qemu.write_function_argument(1, len).unwrap();
+    let mut harness =
+        |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut _, input: &BytesInput| {
+            let qemu = emulator.qemu();
+            let mut new_byte_in = input.clone();
+            new_byte_in.extend([13].iter());
+            let target = new_byte_in.target_bytes();
+            let mut buf = target.as_slice();
+            let mut len = buf.len();
 
-    //             match qemu.run() {
-    //                 Ok(QemuExitReason::Breakpoint(_)) => {}
-    //                 Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-    //                     Signal::SigInterrupt,
-    //                 ))) => process::exit(0),
-    //                 Ok(QemuExitReason::Crash) => {
-    //                     println!("Crash crashed!");
-    //                 },
-    //                 Ok(QemuExitReason::SyncExit) => {
-    //                     println!("SyncExit crashed!");
-    //                 },
-    //                 Ok(QemuExitReason::Timeout) => {
-    //                     println!("Timeout crashed!");
-    //                 },
-    //                 Err(_e) => {
-    //                     panic!("QEMU unexpected error: {:?}", _e)
-    //                 },
-    //                 _ => {
-    //                     println!("something not caught");
-    //                 } 
-    //                 // _ => panic!("Unexpected QEMU exit."),
-    //             }
+            if len > MAX_INPUT_SIZE {
+                buf = &buf[0..MAX_INPUT_SIZE];
+                len = MAX_INPUT_SIZE;
+            }
+            // let len = len as GuestReg;
+            // let num: f64 = rand::random_range((BOOTM_FIT_IMAGE_ADDR as f64)..(BOOTM_FIT_IMAGE_ADDR as f64 + (buff.len() as u64) as f64 - (input.len() as u64) as f64));
+            unsafe {
+                // qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, buf).unwrap();
+                // qemu.write_return_address(ret_addr).unwrap();
+                // qemu.write_function_argument(0, input_addr).unwrap();
+                // qemu.write_function_argument(1, len).unwrap();
 
-    //         }
+                match qemu.run() {
+                    Ok(QemuExitReason::Breakpoint(addr)) => {
+                        if addr == kasan_bug_report_breakpoint {
+                            println!("Memory corruption bug found: {:#x}", addr);
+                            return ExitKind::Crash;
+                        } else if addr == ret_addr {
+                            println!("Reached until bootm return: {:#x}", addr);
+                        }
+                    }
+                    Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
+                        Signal::SigInterrupt,
+                    ))) => process::exit(0),
+                    Ok(QemuExitReason::Crash) => {
+                        println!("Crash crashed!");
+                    },
+                    Ok(QemuExitReason::SyncExit) => {
+                        println!("SyncExit crashed!");
+                    },
+                    Ok(QemuExitReason::Timeout) => {
+                        println!("Timeout crashed!");
+                    },
+                    Err(_e) => {
+                        panic!("QEMU unexpected error: {:?}", _e)
+                    },
+                    _ => {
+                        println!("something not caught");
+                    } 
+                    // _ => panic!("Unexpected QEMU exit."),
+                }
+                qemu.restore_fast_snapshot(snap);
 
-    //         ExitKind::Ok
-    //     };
+            }
+
+
+            ExitKind::Ok
+        };
 
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
     // emu.add_breakpoint(
     //     Breakpoint::with_command(
-    //         cli_loop_breakpoint,
+    //         do_bootm_breakpoint,
     //         EndCommand::new(Some(ExitKind::Ok)).into(),
     //         false,
     //     ),
@@ -233,30 +287,40 @@ pub fn fuzz() {
     //             .build()?,
     //     )
     //     .build()?;
-    let dt_load_address: u64 = 0x83000000;
+    // let dt_load_address: u64 = BOOTM_FIT_IMAGE_ADDR; //BOOTM_FIT_IMAGE_ADDR;
     // let kernel_address: u64 = 0x83008000;
-    emu.add_breakpoint(
-        Breakpoint::with_command(
-            cli_loop_breakpoint,
-            StartCommand::new(QemuMemoryChunk::phys(
-                dt_load_address,
-                { MAX_INPUT_SIZE } as GuestReg,
-                None,
-            ))
-            .into(),
-            true,
-        ),
-        true,
-    );
+    // emu.add_breakpoint(
+    //     Breakpoint::with_command(
+    //         do_bootm_breakpoint,
+    //         StartCommand::new(QemuMemoryChunk::phys(
+    //             dt_load_address,
+    //             { MAX_INPUT_SIZE } as GuestReg,
+    //             None,
+    //         ))
+    //         .into(),
+    //         true,
+    //     ),
+    //     true,
+    // );
 
-    emu.add_breakpoint(
-        Breakpoint::with_command(
-            kasan_bug_report_breakpoint,
-            EndCommand::new(Some(ExitKind::Crash)).into(),
-            false,
-        ),
-        true,
-    );
+    // emu.add_breakpoint(
+    //     Breakpoint::with_command(
+    //         kasan_bug_report_breakpoint,
+    //         EndCommand::new(Some(ExitKind::Crash)).into(),
+    //         false,
+    //     ),
+    //     true,
+    // );
+
+    // emu.add_breakpoint(Breakpoint::, enable)
+
+    // emu.add_breakpoint(
+    //     Breakpoint::with_command(
+    //         do_bootm_breakpoint, InputCommand::new(
+    //             QemuMemoryChunk::new(
+
+    //             )
+    //         ), disable_on_trigger), true)
 
     // emu.add_breakpoint(
     //     Breakpoint::with_command(
@@ -338,7 +402,7 @@ pub fn fuzz() {
     )
     .expect("Failed to create QemuExecutor");
 
-executor.break_on_timeout();
+    executor.break_on_timeout();
     // let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
     let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
 

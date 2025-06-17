@@ -24,6 +24,7 @@ libafl_bolts = { path = "../LibAFL/libafl_bolts" }
 libafl_targets = { path = "../LibAFL/libafl_targets" }
 libafl_qemu = { path = "../LibAFL/libafl_qemu" , features = [ "riscv64", "systemmode" ], default-features = false } 
 cargo-make = "0.37.24"
+rand = "0.9.1"
 
 [build-dependencies]
 libafl_qemu_build = { path = "../LibAFL/libafl_qemu/libafl_qemu_build", version = "0.15.1" }

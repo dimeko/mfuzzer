@@ -1927,6 +1927,7 @@ dependencies = [
  "libafl_qemu_build",
  "libafl_targets",
  "log",
+ "rand 0.9.1",
 ]
 
 [[package]]

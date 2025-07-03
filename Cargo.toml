@@ -19,12 +19,14 @@ opt-level = 3
 clap = { version = "4.5.18", features = ["derive"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
-libafl = { path = "../LibAFL/libafl" }
-libafl_bolts = { path = "../LibAFL/libafl_bolts" }
-libafl_targets = { path = "../LibAFL/libafl_targets" }
-libafl_qemu = { path = "../LibAFL/libafl_qemu" , features = [ "riscv64", "systemmode" ], default-features = false } 
+libafl = { path = "../LibAFL/crates/libafl" }
+libafl_bolts = { path = "../LibAFL/crates/libafl_bolts" }
+libafl_targets = { path = "../LibAFL/crates/libafl_targets" }
+libafl_qemu = { path = "../LibAFL/crates/libafl_qemu" , features = [ "riscv64", "systemmode" ], default-features = false } 
 cargo-make = "0.37.24"
+serde = "1.0.219" 
 rand = "0.9.1"
+binwalk = { path = "../../dev/bineko" }
 
 [build-dependencies]
-libafl_qemu_build = { path = "../LibAFL/libafl_qemu/libafl_qemu_build", version = "0.15.1" }
+libafl_qemu_build = { path = "../LibAFL/crates/libafl_qemu/libafl_qemu_build", version = "0.15.1" }

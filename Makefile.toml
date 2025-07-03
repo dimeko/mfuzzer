@@ -43,5 +43,5 @@ args = [
   "-snapshot",
   "-m", "1024M",
   "-bios",
-  "../u-boot/u-boot","-s", "-S"
+  "../u-boot/u-boot"
 ]

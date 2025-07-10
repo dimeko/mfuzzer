@@ -1,26 +1,24 @@
-use std::fs::{DirEntry, File};
+use std::fs::{self, DirEntry, File};
 use env_logger::Builder;
-use libafl::corpus::HasCurrentCorpusId;
+use libafl::corpus::{HasCurrentCorpusId, Testcase};
 use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, SendExiting};
 use libafl::monitors::MultiMonitor;
-use libafl::HasMetadata;
+use libafl::{HasMetadata};
 use libafl_bolts::core_affinity::Cores;
 use libafl_bolts::shmem::StdShMemProvider;
-use log::SetLoggerError;
-use std::io::{BufReader, Read};
-use std::{env, path::PathBuf, process};
+use std::io::{BufReader, Read, Write};
+use std::{env, path::PathBuf};
 use core::time::Duration;
 use libafl::executors::ShadowExecutor;
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
 use libafl::stages::ShadowTracingStage;
-use libafl::state::HasExecutions;
+use libafl::state::{HasCurrentTestcase, HasExecutions};
 use serde::{Deserialize, Serialize};
 use binwalk::Binwalk;
-use std::io;
-use std::collections::HashMap;
+use std::{io, process};
 
 use libafl::{
-    corpus::{Corpus, InMemoryOnDiskCorpus, OnDiskCorpus},
+    corpus::{Corpus, InMemoryOnDiskCorpus},
     executors::ExitKind,
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
@@ -33,7 +31,7 @@ use libafl::{
     state::{HasCorpus, StdState},Error
 };
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::{AsSlice};
+use libafl_bolts::{generic_hash_std, AsSlice};
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
@@ -61,6 +59,23 @@ use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE, 
 
 // -------------------------------------------- Start of Metadata --------------------------------------------
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[expect(clippy::unsafe_derive_deserialize)] // for SerdeAny
+struct RegionOffsetMetadata {
+    // initial_image_regions: Vec<ImageRegionDetails>,
+    // inputs_to_image_region_details: HashMap<String, Vec<ImageRegionDetails>> 
+    region: usize,
+    region_offset: usize
+}
+
+impl RegionOffsetMetadata {
+    fn new(region: usize, region_offset: usize) -> Self {
+        RegionOffsetMetadata { region, region_offset }
+    }
+}
+
+libafl_bolts::impl_serdeany!(RegionOffsetMetadata);
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 struct ImageRegionDetails {
     offset: usize,
     /// A UUID uniquely identifying this signature result; auto-populated
@@ -74,8 +89,9 @@ struct ImageRegionDetails {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[expect(clippy::unsafe_derive_deserialize)] // for SerdeAny
 struct ByteOffsetsOfInterestMetadata {
-    initial_image_regions: Vec<ImageRegionDetails>,
-    inputs_to_image_region_details: HashMap<String, Vec<ImageRegionDetails>> 
+    // initial_image_regions: Vec<ImageRegionDetails>,
+    // inputs_to_image_region_details: HashMap<String, Vec<ImageRegionDetails>> 
+    pub image_region_details: Vec<ImageRegionDetails> 
 }
 
 impl ImageRegionDetails {
@@ -91,24 +107,8 @@ impl ByteOffsetsOfInterestMetadata {
     #[must_use]
     fn new(imgr: Vec<ImageRegionDetails>) -> Self {
         Self { 
-            initial_image_regions: imgr,
-            inputs_to_image_region_details: HashMap::new() }
-    }
-
-    fn get_image_regions_by_hash(&self, h: String) -> Option<&Vec<ImageRegionDetails>> {
-        self.inputs_to_image_region_details.get(&h).to_owned()
-    }
-
-    fn set_image_regions_by_hash(&mut self, i: String, d: ImageRegionDetails) {
-        if self.inputs_to_image_region_details.contains_key(&i) {
-            self.inputs_to_image_region_details.entry(i.clone()).and_modify(|r| r.push(d));
-        } else {
-            self.inputs_to_image_region_details.insert(i, vec![d]);
-        }
-    }
-
-    fn get_initial_image_regions(self) -> Vec<ImageRegionDetails> {
-        self.initial_image_regions
+            // initial_image_regions: imgr,
+            image_region_details: imgr }
     }
 
     fn binwalk_to_image_regions(bw: Binwalk, fdata: &[u8]) -> Vec<ImageRegionDetails> {
@@ -120,14 +120,15 @@ impl ByteOffsetsOfInterestMetadata {
                     section.clone().name, 
                 ));
             // self.set_image_regions_by_hash(i.clone(), image_region.clone());
-            // log::info!("section: {:?}", image_region);
+            // log::debug!("section: {:?}", image_region);
         }
         image_regions
     }
+    
 
     // fn shift_offsets(&mut self, idx: usize, length: usize) {
-    //     for i in idx..self.offsets.len() {
-    //         self.offsets[i].offset = self.offsets[i].offset + length
+    //     for i in idx..self.image_region_details.len() {
+    //         self.image_region_details[i].offset = self.image_region_details[i].offset + length
     //     }
     // }
 }
@@ -156,16 +157,16 @@ where
 pub fn fuzz() {      
     let mut builder = Builder::from_default_env();
 
-    let log_level: log::LevelFilter = log::LevelFilter::Debug;
+    let log_level: log::LevelFilter = log::LevelFilter::Info;
     
     builder
         .filter(None, log_level)
         .init();
     
-    let timeout = Duration::from_millis(500);
-    let corpus_dirs = PathBuf::from("./corpus");
-    let objective_dir = PathBuf::from("./crashes");
-    let cores = Cores::from_cmdline("1,2,3,4").unwrap();
+    let timeout = Duration::from_millis(2200);
+    let corpus_dirs = PathBuf::from("./booti_corpus");
+    let objective_dir = PathBuf::from("./results/crashes");
+    let cores = Cores::from_cmdline("1-3").unwrap();
 
     let corpus_files = corpus_dirs
         .read_dir()
@@ -177,9 +178,9 @@ pub fn fuzz() {
     let num_cores = cores.ids.len();
     let files_per_core = (num_files as f64 / num_cores as f64).ceil() as usize;
 
-    println!("corpus_dirs: {:?}", corpus_dirs);
-    println!("objective_dir: {:?}", objective_dir);
-    println!("MAX_INPUT_SIZE: {:?}", MAX_INPUT_SIZE);
+    log::info!("corpus_dirs: {:?}", corpus_dirs);
+    log::info!("objective_dir: {:?}", objective_dir);
+    log::info!("MAX_INPUT_SIZE: {:?}", MAX_INPUT_SIZE);
     let mut elf_buffer = Vec::new();
     let elf = EasyElf::from_file(
         env::var("KERNEL").expect("KERNEL env not set"),
@@ -193,7 +194,7 @@ pub fn fuzz() {
             0,
         )
         .expect("Symbol or env do_bootm not found") as GuestPhysAddr;
-    println!("do_bootm @ {do_bootm_breakpoint:#x}");
+    log::info!("do_bootm @ {do_bootm_breakpoint:#x}");
     
     let kasan_bug_report_breakpoint = elf
         .resolve_symbol(
@@ -201,7 +202,7 @@ pub fn fuzz() {
             0,
         )
         .expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-    println!("kasan_bug_report @ {kasan_bug_report_breakpoint:#x}");
+    log::info!("kasan_bug_report @ {kasan_bug_report_breakpoint:#x}");
 
     let do_reset_breakpoint = elf
         .resolve_symbol(
@@ -209,7 +210,7 @@ pub fn fuzz() {
             0,
         )
         .expect("Symbol or env do_reset not found") as GuestPhysAddr;
-    println!("do_reset @ {do_reset_breakpoint:#x}");
+    log::info!("do_reset @ {do_reset_breakpoint:#x}");
 
     let reset_cpu_breakpoint = elf
         .resolve_symbol(
@@ -217,9 +218,9 @@ pub fn fuzz() {
             0,
         )
         .expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
-    println!("reset_cpu @ {reset_cpu_breakpoint:#x}");
+    log::info!("reset_cpu @ {reset_cpu_breakpoint:#x}");
 
-   let mut run_client = |state: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
+   let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
 
         let mut edges_observer = unsafe {
             HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
@@ -239,13 +240,13 @@ pub fn fuzz() {
 
         let emu = get_emulator(args, modules).expect("Could not create emulator");
         let devices = emu.list_devices();
-            println!("Devices = {:?}", devices);
+            log::info!("Devices = {:?}", devices);
         let qemu = emu.qemu();
         qemu.set_breakpoint(do_bootm_breakpoint);
         unsafe {
             match qemu.run() {
                 Ok(QemuExitReason::Breakpoint(addr)) => {
-                    println!("Breakpoint hit: {:?}", addr);
+                    log::info!("Breakpoint hit: {:?}", addr);
                 }
                 _ => panic!("Unexpected QEMU exit."),
             }
@@ -261,7 +262,6 @@ pub fn fuzz() {
         buf_reads.read_to_end(&mut fit_image_buff).unwrap();
         // loading initial FIT image in memory
         qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
-
 
         let pc: GuestReg = qemu.read_reg(Regs::Pc).unwrap();
         log::info!("Break at {pc:#x}");
@@ -288,96 +288,102 @@ pub fn fuzz() {
                 let len = buf.len();
 
                 let mut ret: ExitKind = ExitKind::Ok;
-                let corpus: &InMemoryOnDiskCorpus<libafl::inputs::ValueInput<Vec<u8>>> = state.corpus();
-                let offsets = match state.metadata_map().get::<ByteOffsetsOfInterestMetadata>() {
-                    Some(m) => {
-                        let offsets = match state.current_corpus_id().unwrap() {
-                            Some(r) => {
-                                let pci = match corpus.prev(r) {
-                                    Some(rr) => {
-                                        m.get_image_regions_by_hash(rr.to_string()).unwrap().clone()
-                                    },
-                                    None => {
-                                        Vec::new()
-                                    }
-                                };
-                                pci
-                            },
-                            None => {
-                                let initial_image_regions = m.clone().get_initial_image_regions();
-                                initial_image_regions
-                            }
-                        };
-                        offsets
+
+                let bydm = match state.metadata_map().get::<ByteOffsetsOfInterestMetadata>() {
+                    Some(r) => {
+                        r.to_owned()
                     },
                     None => {
-                        Vec::new()
+                        log::debug!("image metadata not found ...");
+                        return ExitKind::Ok
                     }
                 };
 
-                
-                for off in offsets {
-                    if off.name.contains("SHA256") {
-                        log::info!("found SHA256 signature section");
+
+                let mut region_index = 0;
+                let rand_index = rand::random_range(0..bydm.image_region_details.len());
+                let mut rand_region_offset = 0;
+                for off in bydm.clone().image_region_details {
+                    if region_index == rand_index {
                         region.0 = off.offset;
+                        log::info!("region start: {:#x}", BOOTM_FIT_IMAGE_ADDR + (region.0 as u64));
                         region.1 = off.offset + off.size;
+                        log::info!("region end: {:#x}", BOOTM_FIT_IMAGE_ADDR + (region.1 as u64));
+                        rand_region_offset = rand::random_range(region.0..region.1);
+                        log::info!("putting input in {:?} region at {:#x}", off.name, BOOTM_FIT_IMAGE_ADDR + (rand_region_offset as u64));
+
+                        break;
                     }
+                    region_index = region_index + 1;
                 }
                 
-                if len > region.1 - region.0 {
-                    buf = &buf[0..(region.1 - region.0)];
-                    // len = region.1 - region.0;
+                if len > region.1 - rand_region_offset {
+                    buf = &buf[0..(region.1 - rand_region_offset)];
                 }
+                let current_testcase: Option<Testcase<BytesInput>> = match state.current_testcase()  {
+                    Ok(t) => {
+                        t.clone().add_metadata(RegionOffsetMetadata::new(region.0, rand_region_offset));
+                        t.clone().metadata_map_mut().insert(RegionOffsetMetadata::new(region.0, rand_region_offset));
 
-                // meta.set_image_regions_by_hash(current_corpus_id.to_string(), )
-                // state.add_metadata(ByteOffsetsOfInterestMetadata::new());
+                        Some(t.to_owned())
+                    },
+                    Err(e) => {
+                        log::error!("error getting test case: {:?}", e);
+                        None
+                    }
+                };
+
+                // }
+                // let mut ct = state.current_testcase_mut().unwrap();
+                //     ct.metadata_map_mut().insert(RegionOffsetMetadata::new(region.0, rand_region_offset));
+                log::debug!("input buf: {:?}", String::from_utf8_lossy(buf));
                 unsafe {
-                    qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (region.0 as u64), buf).unwrap();
-
+                    qemu.write_mem(BOOTM_FIT_IMAGE_ADDR  + (rand_region_offset as u64), buf).unwrap();
                     match qemu.run() {
                         Ok(QemuExitReason::Breakpoint(_)) => {}
                         Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
                             Signal::SigInterrupt,
                         ))) => process::exit(0),
                         Ok(QemuExitReason::Crash) => {
-                            println!("Crash crashed!");
+                            log::debug!("Crash crashed!");
                             ret = ExitKind::Crash;
                         },
                         Ok(QemuExitReason::SyncExit) => {
-                            println!("SyncExit crashed!");
+                            log::debug!("SyncExit crashed!");
                             ret = ExitKind::Crash;
                         },
                         Ok(QemuExitReason::Timeout) => {
-                            println!("Timeout crashed!");
+                            log::debug!("Timeout crashed!");
                             ret = ExitKind::Ok;
                         },
                         Err(_e) => {
                             panic!("QEMU unexpected error: {:?}", _e);
                         },
                         _ => {
-                            println!("something not caught");
+                            log::debug!("something not caught");
                             ret = ExitKind::Ok;
                         } 
                     }
 
-                    log::info!("cpu nums: {:?}", qemu.num_cpus());
+                    log::debug!("cpu nums: {:?}", qemu.num_cpus());
                     let mut pcs = (0..qemu.num_cpus())
                         .map(|i| qemu.cpu_from_index(i).unwrap())
                         .map(|cpu| -> Result<u64, QemuRWError> { 
-                            log::info!("core: {:?}", cpu.index());
+                            log::debug!("core: {:?}", cpu.index());
                             cpu.read_reg(Regs::Pc)
                         });
 
                     if ret == ExitKind::Ok {        
                         ret = match pcs
                             .find(|pc| {
-                                if (kasan_bug_report_breakpoint..kasan_bug_report_breakpoint+9).contains(pc.as_ref().unwrap_or(&0)) {
+                                log::debug!("program counter: {:#x}", pc.clone().unwrap());
+                                if (kasan_bug_report_breakpoint-9..kasan_bug_report_breakpoint+9).contains(pc.as_ref().unwrap_or(&0)) {
                                     true
-                                } else if (ret_addr..ret_addr+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                } else if (ret_addr-9..ret_addr+9).contains(pc.as_ref().unwrap_or(&0))  {
                                     true
-                                } else if (reset_cpu_breakpoint..reset_cpu_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                } else if (reset_cpu_breakpoint-9..reset_cpu_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
                                     true
-                                } else if (do_reset_breakpoint..do_reset_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                } else if (do_reset_breakpoint-9..do_reset_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
                                     true
                                 } else {
                                     false
@@ -387,34 +393,74 @@ pub fn fuzz() {
                             Some(_addr) => {
                                 let addr = _addr.unwrap();
                                 if addr == kasan_bug_report_breakpoint {
-                                    println!("Memory corruption bug found: {:#x}", addr);
+                                    log::warn!("Memory corruption bug found: {:#x}", addr);
                                     ExitKind::Crash
                                 } else if addr == ret_addr {
-                                    println!("Reached until bootm return: {:#x}", addr);
+                                    log::debug!("Reached until bootm return: {:#x}", addr);
                                     ExitKind::Ok
                                 } else if addr == reset_cpu_breakpoint {
-                                    println!("Reached until reset_cpu return: {:#x}", addr);
+                                    log::debug!("Reached until reset_cpu return: {:#x}", addr);
                                     ExitKind::Ok
                                 } else if addr == do_reset_breakpoint {
-                                    println!("Reached until do_reset return: {:#x}", addr);
+                                    log::debug!("Reached until do_reset return: {:#x}", addr);
                                     ExitKind::Ok
                                 } else {
+                                    log::debug!("No breakpoint was hit");
                                     ExitKind::Ok
                                 }
                             },
-                            None => ExitKind::Crash,
+                            None => {
+                                log::debug!("None of the set breakpoints was hit. Exit ok");
+                                ExitKind::Ok
+                            },
                         };
                     }
-                    println!("restoring snapshot...");
+                    log::debug!("restoring snapshot...");
                     qemu.restore_fast_snapshot(snap);
                     // qemu.load_snapshot("uboot_snapshot", true);
-                    println!("result: {:?}", ret);
+                    log::debug!("result: {:?}", ret);
                     counter = counter + 1;
 
-                    // If we decide to keep the new (mutated) image across executions then
-                    // we will need to use shift_offsets at some point in order to update
-                    // the image details       
+                    if ret == ExitKind::Crash {
+                        match fs::OpenOptions::new().create(true).append(true).open("./results/testcase_to_offsets.txt") {
+                            Ok(mut f) => {
+                                // let s = current_testcase.
+                                // state.current_input_cloned()
+                                match current_testcase {
+                                    Some(_) => {
+                                        match state.current_corpus_id() {
+                                            Ok(_) => {
+                                                let input_hash = generic_hash_std(input);
+                                                
+                                                log::debug!("metadata file name: {:#x}", input_hash);
+                                                let bbbuf = format!("{:#x}",input_hash) + ": " + " image offset -> " + format!("{:#x}", BOOTM_FIT_IMAGE_ADDR  + (rand_region_offset as u64)).as_str() + "\n";
+                                                match f.write(bbbuf.as_bytes()) {
+                                                    Ok(r) => {
+                                                        log::debug!("new interesting test case saved. Saved {} bytes", r);
+                                                    },
+                                                    Err(r) => {
+                                                        log::error!("error saving input offset to file: {:?}", r);
+                                                    }
+                                                }
+                                            },
+                                            Err(e) => {
+                                                log::error!("error current corpus: {:?}", e);
+                                            }
+                                        }
+                                    },
+                                    None => {
+                                        log::error!("there is no current testcase");
+                                    }
 
+                                }
+                            },
+                            Err(e) => {
+                                log::error!("could not open file: {:?}", e);
+                            }
+                        };
+                    }
+
+                    // let m = state.metadata_or_insert_with(|| {RegionOffsetMetadata::new(region.0, rand_region_offset)});
                     ret
                 }
             };
@@ -457,10 +503,10 @@ pub fn fuzz() {
                 // RNG
                 StdRand::with_seed(current_nanos()),
                 // Corpus that will be evolved, we keep it in memory for performance
-                InMemoryOnDiskCorpus::new("corpus_gen").expect("Shiet not corpus_gen"),
+                InMemoryOnDiskCorpus::new("results/corpus_gen").expect("Shiet not corpus_gen"),
                 // Corpus in which we store solutions (crashes in this example),
                 // on disk so the user can get them after stopping the fuzzer
-                OnDiskCorpus::new(objective_dir.clone()).unwrap(),
+                InMemoryOnDiskCorpus::new(objective_dir.clone()).expect("Shiet not crashes"),
                 // States of the feedbacks.
                 // The feedbacks can report the data that should persist in the State.
                 &mut feedback,
@@ -494,7 +540,7 @@ pub fn fuzz() {
             i2s,
             StdMutationalStage::new(mutator),
         );
-        println!("Initializing monitor");
+        log::debug!("Initializing monitor");
 
         // Create a QEMU in-process executor
         let mut executor = QemuExecutor::new(
@@ -518,18 +564,29 @@ pub fn fuzz() {
             state
                 .load_initial_inputs_forced(&mut fuzzer, &mut executor, &mut mgr, &files)
                 .unwrap_or_else(|_| {
-                    println!("Failed to load initial corpus at {:?}", &files);
+                    log::debug!("Failed to load initial corpus at {:?}", &files);
                     process::exit(0);
                 });
-            println!("We imported {} inputs from disk.", state.corpus().count());
+            log::debug!("We imported {} inputs from disk.", state.corpus().count());
         }
 
-        let binwalker = Binwalk::new();
-        let mut byd = ByteOffsetsOfInterestMetadata::new(
-            ByteOffsetsOfInterestMetadata::binwalk_to_image_regions(binwalker, &fit_image_buff)
-        );
+        let _ = match state.metadata_map().get::<ByteOffsetsOfInterestMetadata>() {
+            Some(r) => {
+                // log::warn!("got ByteOffsetsOfInterestMetadata metadata while on corpus {:?}: {:?}", corpus, r.clone().image_region_details);    
+                r.to_owned()
+            },
+            None => {
+                let binwalker = Binwalk::new();
+                log::debug!("binwalking stored image ...");
 
-        state.add_metadata(byd);
+                let byd = ByteOffsetsOfInterestMetadata::new(
+                    ByteOffsetsOfInterestMetadata::binwalk_to_image_regions(binwalker, &fit_image_buff)
+                );
+                // log::warn!("created NEW ByteOffsetsOfInterestMetadata metadata while on corpus {:?}: {:?}", corpus, byd.clone().image_region_details);    
+                state.metadata_map_mut().insert(byd.clone());
+                byd.to_owned()
+            }
+        };
 
         fuzzer
             .fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)
@@ -539,10 +596,9 @@ pub fn fuzz() {
     };
     let shmem_provider = StdShMemProvider::new().expect("Failed to init shared memory");
 
-    let monitor = MultiMonitor::new(|s| println!("{s}"));
+    let monitor = MultiMonitor::new(|s| log::debug!("{s}"));
 
     let broker_port = 1337;
-    
 
     match Launcher::builder()
         .shmem_provider(shmem_provider)
@@ -556,7 +612,7 @@ pub fn fuzz() {
         .launch()
     {
         Ok(()) => (),
-        Err(Error::ShuttingDown) => println!("Fuzzing stopped by user. Good bye."),
+        Err(Error::ShuttingDown) => log::debug!("Fuzzing stopped by user. Good bye."),
         Err(err) => panic!("Failed to run launcher: {err:?}"),
     }
 }

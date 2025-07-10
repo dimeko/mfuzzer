@@ -8,3 +8,4 @@ venv
 ./kasan.c
 notes.md
 kasan.c
+results/

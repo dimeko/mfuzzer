@@ -154,6 +154,14 @@ where
         .build()
 }
 
+fn format_execution_output_message(inhash: String, inoff: &str, execution_msg: String) -> String {
+    format!("{}: {:?}, {:?}\n",
+        inhash,
+        inoff,
+        execution_msg
+    )
+}
+
 pub fn fuzz() {      
     let mut builder = Builder::from_default_env();
 
@@ -164,7 +172,7 @@ pub fn fuzz() {
         .init();
     
     let timeout = Duration::from_millis(2200);
-    let corpus_dirs = PathBuf::from("./booti_corpus");
+    let corpus_dirs = PathBuf::from("./corpus");
     let objective_dir = PathBuf::from("./results/crashes");
     let cores = Cores::from_cmdline("1-3").unwrap();
 
@@ -286,6 +294,8 @@ pub fn fuzz() {
                 let target = new_byte_in.target_bytes();
                 let mut buf = target.as_slice();
                 let len = buf.len();
+                let mut execution_output_message = String::new();
+                let mut breakpoint_hit = false;
 
                 let mut ret: ExitKind = ExitKind::Ok;
 
@@ -299,9 +309,9 @@ pub fn fuzz() {
                     }
                 };
 
-
                 let mut region_index = 0;
-                let rand_index = rand::random_range(0..bydm.image_region_details.len());
+                let rand_index = 0; //rand::random_range(0..bydm.image_region_details.len());
+                // let rand_index = 0;
                 let mut rand_region_offset = 0;
                 for off in bydm.clone().image_region_details {
                     if region_index == rand_index {
@@ -311,19 +321,19 @@ pub fn fuzz() {
                         log::info!("region end: {:#x}", BOOTM_FIT_IMAGE_ADDR + (region.1 as u64));
                         rand_region_offset = rand::random_range(region.0..region.1);
                         log::info!("putting input in {:?} region at {:#x}", off.name, BOOTM_FIT_IMAGE_ADDR + (rand_region_offset as u64));
-
+                        execution_output_message.push_str(format!(" -> region: {:?} ", off.name).as_str());
                         break;
                     }
                     region_index = region_index + 1;
                 }
                 
-                if len > region.1 - rand_region_offset {
-                    buf = &buf[0..(region.1 - rand_region_offset)];
-                }
+                // if len > region.1 - rand_region_offset {
+                //     buf = &buf[0..(region.1 - rand_region_offset)];
+                // }
                 let current_testcase: Option<Testcase<BytesInput>> = match state.current_testcase()  {
                     Ok(t) => {
-                        t.clone().add_metadata(RegionOffsetMetadata::new(region.0, rand_region_offset));
-                        t.clone().metadata_map_mut().insert(RegionOffsetMetadata::new(region.0, rand_region_offset));
+                        // t.clone().add_metadata(RegionOffsetMetadata::new(region.0, rand_region_offset));
+                        // t.clone().metadata_map_mut().insert(RegionOffsetMetadata::new(region.0, rand_region_offset));
 
                         Some(t.to_owned())
                     },
@@ -340,26 +350,33 @@ pub fn fuzz() {
                 unsafe {
                     qemu.write_mem(BOOTM_FIT_IMAGE_ADDR  + (rand_region_offset as u64), buf).unwrap();
                     match qemu.run() {
-                        Ok(QemuExitReason::Breakpoint(_)) => {}
+                        Ok(QemuExitReason::Breakpoint(_)) => {
+                            breakpoint_hit = true;
+                        },
                         Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
                             Signal::SigInterrupt,
                         ))) => process::exit(0),
                         Ok(QemuExitReason::Crash) => {
                             log::debug!("Crash crashed!");
+                            execution_output_message.push_str(" -> crash ");
                             ret = ExitKind::Crash;
                         },
                         Ok(QemuExitReason::SyncExit) => {
                             log::debug!("SyncExit crashed!");
+                            execution_output_message.push_str(" -> sync_exit ");
                             ret = ExitKind::Crash;
                         },
                         Ok(QemuExitReason::Timeout) => {
                             log::debug!("Timeout crashed!");
+                            execution_output_message.push_str(" -> timeout ");
                             ret = ExitKind::Ok;
                         },
                         Err(_e) => {
+                            execution_output_message.push_str(" -> panic ");
                             panic!("QEMU unexpected error: {:?}", _e);
                         },
                         _ => {
+                            execution_output_message.push_str(" -> not caught ");
                             log::debug!("something not caught");
                             ret = ExitKind::Ok;
                         } 
@@ -373,17 +390,21 @@ pub fn fuzz() {
                             cpu.read_reg(Regs::Pc)
                         });
 
-                    if ret == ExitKind::Ok {        
+                    if breakpoint_hit {        
                         ret = match pcs
                             .find(|pc| {
                                 log::debug!("program counter: {:#x}", pc.clone().unwrap());
                                 if (kasan_bug_report_breakpoint-9..kasan_bug_report_breakpoint+9).contains(pc.as_ref().unwrap_or(&0)) {
+                                    execution_output_message.push_str(" -> kasan_bug_report_bp ");
                                     true
                                 } else if (ret_addr-9..ret_addr+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    execution_output_message.push_str(" -> ret_addr ");
                                     true
                                 } else if (reset_cpu_breakpoint-9..reset_cpu_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    execution_output_message.push_str(" -> reset_cpu_breakpoint ");
                                     true
                                 } else if (do_reset_breakpoint-9..do_reset_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    execution_output_message.push_str(" -> do_reset_breakpoint ");
                                     true
                                 } else {
                                     false
@@ -394,23 +415,29 @@ pub fn fuzz() {
                                 let addr = _addr.unwrap();
                                 if addr == kasan_bug_report_breakpoint {
                                     log::warn!("Memory corruption bug found: {:#x}", addr);
+                                    execution_output_message.push_str(" -> memory corruption bug ");
                                     ExitKind::Crash
                                 } else if addr == ret_addr {
                                     log::debug!("Reached until bootm return: {:#x}", addr);
+                                    execution_output_message.push_str(" -> memory bootm return ");
                                     ExitKind::Ok
                                 } else if addr == reset_cpu_breakpoint {
                                     log::debug!("Reached until reset_cpu return: {:#x}", addr);
+                                    execution_output_message.push_str(" -> memory reset_cpu ");
                                     ExitKind::Ok
                                 } else if addr == do_reset_breakpoint {
                                     log::debug!("Reached until do_reset return: {:#x}", addr);
+                                    execution_output_message.push_str(" -> memory do_reset ");
                                     ExitKind::Ok
                                 } else {
+                                    execution_output_message.push_str(" -> should not reach here, no bp was hit ");
                                     log::debug!("No breakpoint was hit");
                                     ExitKind::Ok
                                 }
                             },
                             None => {
                                 log::debug!("None of the set breakpoints was hit. Exit ok");
+                                execution_output_message.push_str(" -> no breakpoint hit ");
                                 ExitKind::Ok
                             },
                         };
@@ -419,46 +446,52 @@ pub fn fuzz() {
                     qemu.restore_fast_snapshot(snap);
                     // qemu.load_snapshot("uboot_snapshot", true);
                     log::debug!("result: {:?}", ret);
+
+                    // if ret == ExitKind::Crash {
+                    match fs::OpenOptions::new().create(true).append(true).open("./results/testcase_to_offsets.txt") {
+                        Ok(mut f) => {
+                            // let s = current_testcase.
+                            // state.current_input_cloned()
+                            match current_testcase {
+                                Some(_) => {
+                                    match state.current_corpus_id() {
+                                        Ok(_) => {
+                                            let input_hash = generic_hash_std(input);
+                                            execution_output_message.push_str(format!(" -> result {:?}", ret).as_str());
+                                            execution_output_message.push_str(format!(" -> execution {}", counter).as_str());
+
+                                            log::debug!("metadata file name: {:#x}", input_hash);
+                                            let bbbuf = format_execution_output_message(
+                                            format!("{:#x}",input_hash),
+                                            format!("{:#x}", BOOTM_FIT_IMAGE_ADDR  + (rand_region_offset as u64)).as_str(),
+                                            execution_output_message
+                                            );
+                                            match f.write(bbbuf.as_bytes()) {
+                                                Ok(r) => {
+                                                    log::debug!("new interesting test case saved. Saved {} bytes", r);
+                                                },
+                                                Err(r) => {
+                                                    log::error!("error saving input offset to file: {:?}", r);
+                                                }
+                                            }
+                                        },
+                                        Err(e) => {
+                                            log::error!("error current corpus: {:?}", e);
+                                        }
+                                    }
+                                },
+                                None => {
+                                    log::error!("there is no current testcase");
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            log::error!("could not open file: {:?}", e);
+                        }
+                    };
                     counter = counter + 1;
 
-                    if ret == ExitKind::Crash {
-                        match fs::OpenOptions::new().create(true).append(true).open("./results/testcase_to_offsets.txt") {
-                            Ok(mut f) => {
-                                // let s = current_testcase.
-                                // state.current_input_cloned()
-                                match current_testcase {
-                                    Some(_) => {
-                                        match state.current_corpus_id() {
-                                            Ok(_) => {
-                                                let input_hash = generic_hash_std(input);
-                                                
-                                                log::debug!("metadata file name: {:#x}", input_hash);
-                                                let bbbuf = format!("{:#x}",input_hash) + ": " + " image offset -> " + format!("{:#x}", BOOTM_FIT_IMAGE_ADDR  + (rand_region_offset as u64)).as_str() + "\n";
-                                                match f.write(bbbuf.as_bytes()) {
-                                                    Ok(r) => {
-                                                        log::debug!("new interesting test case saved. Saved {} bytes", r);
-                                                    },
-                                                    Err(r) => {
-                                                        log::error!("error saving input offset to file: {:?}", r);
-                                                    }
-                                                }
-                                            },
-                                            Err(e) => {
-                                                log::error!("error current corpus: {:?}", e);
-                                            }
-                                        }
-                                    },
-                                    None => {
-                                        log::error!("there is no current testcase");
-                                    }
-
-                                }
-                            },
-                            Err(e) => {
-                                log::error!("could not open file: {:?}", e);
-                            }
-                        };
-                    }
+                    // }
 
                     // let m = state.metadata_or_insert_with(|| {RegionOffsetMetadata::new(region.0, rand_region_offset)});
                     ret

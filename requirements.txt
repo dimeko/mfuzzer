@@ -1,1 +1,2 @@
-shutil
+pytest-shutil==1.8.1
+pycparser==2.22

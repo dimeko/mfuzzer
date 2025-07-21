@@ -10,6 +10,8 @@ args = [
 
 [tasks.build_uboot]
 # dependencies = ["patch_uboot"]
+# first you have to run the necessary commands to generate the configuration
+# make CROSS_COMPILE=riscv64-linux-gnu- qemu-riscv64_defconfig
 command = "make"
 args = [
   "-C",

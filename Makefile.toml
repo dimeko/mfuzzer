@@ -15,10 +15,11 @@ args = [
 command = "make"
 args = [
   "-C",
-  "../u-boot",
-  "HOSTCC=clang-18",
+  "../u-boot-clean",
+  "HOSTCC=clang-19",
   "CROSS_COMPILE=riscv64-linux-gnu-",
-  "CC=clang-18"
+  "CC=clang-19",
+  "CROSS_COMPILATION_TOOLCHAIN_DIR=/usr/riscv64-linux-gnu/bin/"
 ]
 
 [tasks.build_fuzzer]
@@ -45,5 +46,5 @@ args = [
   "-snapshot",
   "-m", "1024M",
   "-bios",
-  "../u-boot/u-boot"
+  "../u-boot-clean/u-boot"
 ]

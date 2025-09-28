@@ -1,3 +1,7 @@
+
+use std::fs::OpenOptions;
+use slog::Drain;
+
 use std::fs::{self, DirEntry, File};
 use env_logger::Builder;
 use libafl::corpus::{HasCurrentCorpusId, Testcase};
@@ -54,6 +58,13 @@ use libafl_qemu::{
 // use libafl_qemu::func_backdoor_hook_wrapper
 const MAX_INPUT_SIZE: usize = 1024 * 1024 * 1024 * 10;
 const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
+
+
+// const INITIAL_IMAGE_TO_LOAD: &'static str = "./booti_corpus/ffa.itb";
+// const CORPUS_DIR: &'static str = "./corpus"; 
+const INITIAL_IMAGE_TO_LOAD: &'static str = "./simple_booti_corpus/ffa2_header";
+const CORPUS_DIR: &'static str = "./simple_corpus"; 
+const CRASHES_DIR: &'static str = "./results/crashes";
 
 use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
 
@@ -164,7 +175,7 @@ fn format_execution_output_message(inhash: String, inoff: &str, execution_msg: S
 
 pub fn fuzz() {      
     let mut builder = Builder::from_default_env();
-
+    
     let log_level: log::LevelFilter = log::LevelFilter::Info;
     
     builder
@@ -172,8 +183,8 @@ pub fn fuzz() {
         .init();
     
     let timeout = Duration::from_millis(2200);
-    let corpus_dirs = PathBuf::from("./corpus");
-    let objective_dir = PathBuf::from("./results/crashes");
+    let corpus_dirs = PathBuf::from(CORPUS_DIR);
+    let objective_dir = PathBuf::from(CRASHES_DIR);
     let cores = Cores::from_cmdline("1-3").unwrap();
 
     let corpus_files = corpus_dirs
@@ -206,10 +217,10 @@ pub fn fuzz() {
     
     let kasan_bug_report_breakpoint = elf
         .resolve_symbol(
-            &env::var("kasan_bug_report").unwrap_or_else(|_| "kasan_bug_report".to_owned()),
-            0,
-        )
-        .expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
+                &env::var("kasan_bug_report").unwrap_or_else(|_| "kasan_bug_report".to_owned()),
+                0,
+            )
+            .expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
     log::info!("kasan_bug_report @ {kasan_bug_report_breakpoint:#x}");
 
     let do_reset_breakpoint = elf
@@ -262,7 +273,7 @@ pub fn fuzz() {
         qemu.remove_breakpoint(do_bootm_breakpoint);
         // qemu.entry_break();
 
-        let ftbfs = File::open("./booti_corpus/ffa.itb").unwrap();
+        let ftbfs = File::open(INITIAL_IMAGE_TO_LOAD).unwrap();
 
         let mut fit_image_buff: Vec<u8> = Vec::new();
 
@@ -285,15 +296,31 @@ pub fn fuzz() {
         let mut counter = 0;
         let mut region: (usize, usize) = (0,0);
         let snap = qemu.create_fast_snapshot(true);
-        // qemu.save_snapshot("uboot_snapshot", true);
+        qemu.save_snapshot("uboot_snapshot", true);
         
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+
+                let log_path = "mfuzzer_loggings.log";
+                let file = OpenOptions::new()
+                .create(false)
+                .append(true)
+                .write(true)
+                .truncate(false)
+                .open(log_path)
+                .unwrap();
+
+                let decorator = slog_term::PlainDecorator::new(file);
+                let drain = slog_term::FullFormat::new(decorator).build().fuse();
+                let drain = slog_async::Async::new(drain).build().fuse();
+
+                let _log = slog::Logger::root(drain, o!());
+
                 let qemu = emulator.qemu();
                 let new_byte_in = input.clone();
                 let target = new_byte_in.target_bytes();
-                let mut buf = target.as_slice();
-                let len = buf.len();
+                let buf = target.as_slice();
+                // let len = buf.len();
                 let mut execution_output_message = String::new();
                 let mut breakpoint_hit = false;
 
@@ -342,7 +369,7 @@ pub fn fuzz() {
                         None
                     }
                 };
-
+                let input_hash = generic_hash_std(input);
                 // }
                 // let mut ct = state.current_testcase_mut().unwrap();
                 //     ct.metadata_map_mut().insert(RegionOffsetMetadata::new(region.0, rand_region_offset));
@@ -358,16 +385,19 @@ pub fn fuzz() {
                         ))) => process::exit(0),
                         Ok(QemuExitReason::Crash) => {
                             log::debug!("Crash crashed!");
+                            warn!(_log, "Crash crashed!");
                             execution_output_message.push_str(" -> crash ");
                             ret = ExitKind::Crash;
                         },
                         Ok(QemuExitReason::SyncExit) => {
                             log::debug!("SyncExit crashed!");
+                            warn!(_log, "SyncExit crashed!");
                             execution_output_message.push_str(" -> sync_exit ");
                             ret = ExitKind::Crash;
                         },
                         Ok(QemuExitReason::Timeout) => {
                             log::debug!("Timeout crashed!");
+                            warn!(_log, "Timeout crashed!");
                             execution_output_message.push_str(" -> timeout ");
                             ret = ExitKind::Ok;
                         },
@@ -395,15 +425,18 @@ pub fn fuzz() {
                             .find(|pc| {
                                 log::debug!("program counter: {:#x}", pc.clone().unwrap());
                                 if (kasan_bug_report_breakpoint-9..kasan_bug_report_breakpoint+9).contains(pc.as_ref().unwrap_or(&0)) {
+                                    warn!(_log, "kasan_bug_report_bp, input {}", input_hash);
                                     execution_output_message.push_str(" -> kasan_bug_report_bp ");
                                     true
                                 } else if (ret_addr-9..ret_addr+9).contains(pc.as_ref().unwrap_or(&0))  {
                                     execution_output_message.push_str(" -> ret_addr ");
                                     true
                                 } else if (reset_cpu_breakpoint-9..reset_cpu_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    warn!(_log, "reset_cpu_breakpoint, input {}", input_hash);
                                     execution_output_message.push_str(" -> reset_cpu_breakpoint ");
                                     true
                                 } else if (do_reset_breakpoint-9..do_reset_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    warn!(_log, "do_reset_breakpoint, input {}", input_hash);
                                     execution_output_message.push_str(" -> do_reset_breakpoint ");
                                     true
                                 } else {
@@ -413,8 +446,11 @@ pub fn fuzz() {
                         {
                             Some(_addr) => {
                                 let addr = _addr.unwrap();
+                                
                                 if addr == kasan_bug_report_breakpoint {
                                     log::warn!("Memory corruption bug found: {:#x}", addr);
+                                    
+                                    warn!(_log, "Memory corruption bug found: {:#x} and input {}", addr, input_hash);
                                     execution_output_message.push_str(" -> memory corruption bug ");
                                     ExitKind::Crash
                                 } else if addr == ret_addr {
@@ -423,10 +459,12 @@ pub fn fuzz() {
                                     ExitKind::Ok
                                 } else if addr == reset_cpu_breakpoint {
                                     log::debug!("Reached until reset_cpu return: {:#x}", addr);
+                                    warn!(_log, "Reached until reset_cpu return: {:#x} and input {}", addr, input_hash);
                                     execution_output_message.push_str(" -> memory reset_cpu ");
                                     ExitKind::Ok
                                 } else if addr == do_reset_breakpoint {
                                     log::debug!("Reached until do_reset return: {:#x}", addr);
+                                    warn!(_log, "Reached until do_reset return: {:#x} and input {}", addr, input_hash);
                                     execution_output_message.push_str(" -> memory do_reset ");
                                     ExitKind::Ok
                                 } else {

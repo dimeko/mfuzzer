@@ -1,0 +1,23 @@
+	. = 0x80700000;
+
+. = 0x80700000;
+
+	.kasan_shadow_memory : {
+		__kasan_shadow_memory_start = .;
+		. = . + 0x8000000;
+		__kasan_shadow_memory_end = .;
+	}
+
+    CONFIG_BOOTCOMMAND="bootm 0x90000000"
+
+
+gdb-multiarch -f u-boot -ex "target remote :1234" -ex "b run_command_list" -ex "skip printf"
+
+fit_image_load is the method we want to check if it really can GO WRONG!
+
+
+
+Useful commands:
+```bash
+dd if=input.bin of=output.bin bs=1 skip=40 count=461
+```

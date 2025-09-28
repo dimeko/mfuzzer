@@ -1,6 +1,7 @@
 [env]
-TARGET_DIR = "harness"
-UBOOT = "../u-boot/u-boot"
+KERNEL = "../u-boot-from-scratch-with-kasan/u-boot-clean/u-boot"
+# TARGET_DIR = "harness"
+# UBOOT = "../u-boot/u-boot"
 
 [tasks.patch_uboot]
 command = "python3"
@@ -15,25 +16,25 @@ args = [
 command = "make"
 args = [
   "-C",
-  "../u-boot-clean",
-  "HOSTCC=clang-19",
-  "CROSS_COMPILE=riscv64-linux-gnu-",
-  "CC=clang-19",
-  "CROSS_COMPILATION_TOOLCHAIN_DIR=/usr/riscv64-linux-gnu/bin/"
+  "../u-boot-from-scratch-with-kasan/u-boot-clean",
+  "HOSTCC=clang-18",
+  "CROSS_COMPILE=riscv64-unknown-linux-gnu-",
+  "CC=clang-18",
+  "GCC_TOOLCHAIN_DIR=/usr/riscv64-linux-gnu/bin/"
 ]
 
 [tasks.build_fuzzer]
 command = "cargo"
 args = [
   "build",
-  # "--features",
-  # "riscv64"
+  # # "--features",
   # "--target-dir",
-  # ".",
+  # "./target",
 ]
 
 [tasks.build]
 dependencies = ["build_uboot", "build_fuzzer"]
+
 
 [tasks.fuzz]
 command = "./target/debug/mfuzzer"
@@ -46,5 +47,5 @@ args = [
   "-snapshot",
   "-m", "1024M",
   "-bios",
-  "../u-boot-clean/u-boot"
+  "../u-boot-from-scratch-with-kasan/u-boot-clean/u-boot"
 ]

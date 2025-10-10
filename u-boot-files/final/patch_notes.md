@@ -120,3 +120,42 @@
     ...
     CONFIG_BOOTCOMMAND="bootm 0x90000000"
     ```
+
+### Using KASAN
+
+In order to use `KASAN` we just need to build the object file we want to sanitize with the below flags:
+```
+    CFLAGS_bdinfo.o = -fsanitize=kernel-address 
+    CFLAGS_bdinfo.o += -fno-builtin 
+    CFLAGS_bdinfo.o += -mllvm -asan-mapping-offset=0x70700000
+    CFLAGS_bdinfo.o += -mllvm -asan-instrumentation-with-call-threshold=0
+    CFLAGS_bdinfo.o += -fno-stack-protector
+    CFLAGS_bdinfo.o += -mllvm -asan-stack-dynamic-alloca=1
+    CFLAGS_bdinfo.o += -mllvm -asan-stack=1 
+    CFLAGS_bdinfo.o += -mllvm -asan-globals=1
+```
+This is the U-Boot way of adding custom flags to object files compilation. So we have the below three interesting `Makefiles`:
+- `boot/Makefile`
+- `cmd/Makefile`
+- `common/Makefile`
+
+We can choose whichever `.o` file we see in the file that is built and add the above `KASAN` flags.
+One liner:
+```
+    CFLAGS_bdinfo.o = -fsanitize=kernel-address -fno-builtin -mllvm -asan-mapping-offset=0x70700000 -mllvm -asan-instrumentation-with-call-threshold=0 -fno-stack-protector -mllvm -asan-stack-dynamic-alloca=1 -mllvm -asan-stack=1  -mllvm -asan-globals=1
+```
+
+### Why KASAN offset -> `0x70700000`
+
+This is a very important question to start explaining what `KASAN` is in general.
+As explained many times in various documents, `KASAN` memory (shadow memory) lives inside the same memory where the running program exists and runs. So it can be somewhere next to the `bss` section, the heap, the stack, wherever we choose (theoretically). Shadow memory is a one-to-one matching memory with the real one. So 1 byte of real memory corresponds to 1 bit of shadow memory. The question at this point is. How large should the shadow memory be, in order to fit the whole real memory?
+Of course `RealMemorySize / 8`, where `RealMemorySize` is chosen by the qemu command: `qemu-system-riscv64 ... -m 1024M ...`
+In our case this results to = `0x8000000` which is `134217728` bytes. 
+The next entity that we have to be aware of, is the `KASAN` shadow offset, which is approximately the  bytes from the start of the memoery to the start of the shadow memory. 
+      
+      0x80000000                           | 0x80a00000    +     0x8000000   =   0x88a00000   |
+----- mem_start  --- (sections mapped) --- | shadow_mem_start - (shadow mem) - shadow_mem_end | --- (rest memory, stack, heap etc) ---
+     |                                     |
+     | ------ shadow memory offset ------- |
+
+So in our case, which is `0x70700000`, it is because 

@@ -1,3 +1,5 @@
+
+
 // SPDX-License-Identifier: GPL-2.0+
 /*
  * This code is based on a version (aka dlmalloc) of malloc/free/realloc written
@@ -48,10 +50,85 @@ static inline void MALLOC_COPY(void *dest, const void *src, size_t sz) { memcpy(
  #define cALLOc_impl cALLOc
 #endif
 
-/* Small KASAN initialization variables */
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------ KASAN Initialization ----------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+
 #define KASAN_SHADOW_SHIFT 3
 extern char __kasan_shadow_memory_start;
 extern char __kasan_shadow_memory_end;
+
+#define KASAN_SHADOW_GRANULE_SIZE (1UL << KASAN_SHADOW_SHIFT)
+#define KASAN_SHADOW_MASK (KASAN_SHADOW_GRANULE_SIZE - 1)
+int KASAN_HEAP_HEAD_REDZONE_SIZE = 0x0;
+int KASAN_HEAP_TAIL_REDZONE_SIZE = 0x0;
+
+#define ASAN_SHADOW_UNPOISONED_MAGIC 0x00
+#define ASAN_SHADOW_RESERVED_MAGIC 0xff
+#define ASAN_SHADOW_GLOBAL_REDZONE_MAGIC 0xf9
+#define ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC 0xfa
+#define ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC 0xfb
+#define ASAN_SHADOW_HEAP_FREE_MAGIC 0xfd
+#define KASAN_ALLOCA_LEFT	0xCA
+#define KASAN_ALLOCA_RIGHT	0xCB
+
+
+unsigned long kasan_mem_to_shadow(unsigned long addr) {
+    return (addr >> KASAN_SHADOW_SHIFT) + gd->kasan_shadow_offset;
+}
+
+unsigned long kasan_shadow_to_mem(unsigned long shadow_addr) {
+    return (shadow_addr - gd->kasan_shadow_offset) << KASAN_SHADOW_SHIFT;
+}
+
+static void poison_shadow(unsigned long address, size_t size, uint8_t value) {
+    unsigned long shadow_start, shadow_end;
+    size_t shadow_length = 0;
+
+    shadow_start = kasan_mem_to_shadow(address);
+    shadow_end = kasan_mem_to_shadow(address + size - 1) + 1;
+    shadow_length = shadow_end - shadow_start;
+
+    memset((void *)shadow_start, value, shadow_length);
+}
+
+static void unpoison_shadow(unsigned long address, size_t size) {
+    poison_shadow(address, size & (~KASAN_SHADOW_MASK),
+                    ASAN_SHADOW_UNPOISONED_MAGIC);
+
+    if (size & KASAN_SHADOW_MASK) {
+        uint8_t *shadow = (uint8_t *)kasan_mem_to_shadow(address + size);
+        *shadow = size & KASAN_SHADOW_MASK;
+    }
+}
+
+static void poison_mem(void *address, size_t size, size_t aligned_size) {
+    unpoison_shadow((unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE), size);
+    poison_shadow((unsigned long)address, KASAN_HEAP_HEAD_REDZONE_SIZE,
+        ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC);
+    poison_shadow(
+        (unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_size),
+        KASAN_HEAP_TAIL_REDZONE_SIZE, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
+}
+
+void change_kasan_redzones(int new_value){
+    KASAN_HEAP_HEAD_REDZONE_SIZE = new_value;
+    KASAN_HEAP_TAIL_REDZONE_SIZE = new_value;
+}
+
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------- KASAN End Initialization -----------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
+// --------------------------------------------------------------------------------------------------------------------------------------------
 
 /*
   Emulation of sbrk for WIN32
@@ -2593,65 +2670,6 @@ void malloc_disable_testing(void)
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // --------------------------------------------------------------------------------------------------------------------------------------------
 
-#define KASAN_SHADOW_GRANULE_SIZE (1UL << KASAN_SHADOW_SHIFT)
-#define KASAN_SHADOW_MASK (KASAN_SHADOW_GRANULE_SIZE - 1)
-int KASAN_HEAP_HEAD_REDZONE_SIZE = 0x0;
-int KASAN_HEAP_TAIL_REDZONE_SIZE = 0x0;
-
-#define ASAN_SHADOW_UNPOISONED_MAGIC 0x00
-#define ASAN_SHADOW_RESERVED_MAGIC 0xff
-#define ASAN_SHADOW_GLOBAL_REDZONE_MAGIC 0xf9
-#define ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC 0xfa
-#define ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC 0xfb
-#define ASAN_SHADOW_HEAP_FREE_MAGIC 0xfd
-#define KASAN_ALLOCA_LEFT	0xCA
-#define KASAN_ALLOCA_RIGHT	0xCB
-
-// #ifdef CONFIG_KASAN
-// 	#include "kasan.h"
-// #endif
-unsigned long kasan_mem_to_shadow(unsigned long addr) {
-    return (addr >> KASAN_SHADOW_SHIFT) + gd->kasan_shadow_offset;
-}
-
-unsigned long kasan_shadow_to_mem(unsigned long shadow_addr) {
-    return (shadow_addr - gd->kasan_shadow_offset) << KASAN_SHADOW_SHIFT;
-}
-
-static void poison_shadow(unsigned long address, size_t size, uint8_t value) {
-    unsigned long shadow_start, shadow_end;
-    size_t shadow_length = 0;
-
-    shadow_start = kasan_mem_to_shadow(address);
-    shadow_end = kasan_mem_to_shadow(address + size - 1) + 1;
-    shadow_length = shadow_end - shadow_start;
-
-    memset((void *)shadow_start, value, shadow_length);
-}
-
-static void unpoison_shadow(unsigned long address, size_t size) {
-    poison_shadow(address, size & (~KASAN_SHADOW_MASK),
-                    ASAN_SHADOW_UNPOISONED_MAGIC);
-
-    if (size & KASAN_SHADOW_MASK) {
-        uint8_t *shadow = (uint8_t *)kasan_mem_to_shadow(address + size);
-        *shadow = size & KASAN_SHADOW_MASK;
-    }
-}
-
-static void poison_mem(void *address, size_t size, size_t aligned_size) {
-    unpoison_shadow((unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE), size);
-    poison_shadow((unsigned long)address, KASAN_HEAP_HEAD_REDZONE_SIZE,
-        ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC);
-    poison_shadow(
-        (unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_size),
-        KASAN_HEAP_TAIL_REDZONE_SIZE, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
-}
-
-void change_kasan_redzones(int new_value){
-    KASAN_HEAP_HEAD_REDZONE_SIZE = new_value;
-    KASAN_HEAP_TAIL_REDZONE_SIZE = new_value;
-}
 
 static void kasan_print_16_bytes_no_bug(const char *prefix, unsigned long address) {
     printf("%s0x%X:", prefix, address);

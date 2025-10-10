@@ -141,3 +141,9 @@ TODO:
     8000ba6c:	6145                	addi	sp,sp,48
     8000ba6e:	8082                	ret
 ```
+
+#### Build u-boot
+```bash
+make qemu-riscv64_defconfig
+make CC=clang-19 HOSTCC=clang-19 CROSS_COMPILE=riscv64-unknown-linux-gnu- GCC_TOOLCHAIN_DIR=/opt/riscv/bin/
+```

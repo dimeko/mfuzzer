@@ -1,7 +1,6 @@
 [env]
-KERNEL = "../u-boot-from-scratch-with-kasan/u-boot-clean/u-boot"
-# TARGET_DIR = "harness"
-# UBOOT = "../u-boot/u-boot"
+UBOOT_PATH = "../u-boot-original/u-boot-dimeko/"
+KERNEL = "${UBOOT_PATH}/u-boot"
 
 [tasks.patch_uboot]
 command = "python3"
@@ -16,7 +15,7 @@ args = [
 command = "make"
 args = [
   "-C",
-  "../u-boot-from-scratch-with-kasan/u-boot-clean",
+  "${UBOOT_PATH}",
   "HOSTCC=clang-18",
   "CROSS_COMPILE=riscv64-unknown-linux-gnu-",
   "CC=clang-18",
@@ -27,14 +26,10 @@ args = [
 command = "cargo"
 args = [
   "build",
-  # # "--features",
-  # "--target-dir",
-  # "./target",
 ]
 
 [tasks.build]
 dependencies = ["build_uboot", "build_fuzzer"]
-
 
 [tasks.fuzz]
 command = "./target/debug/mfuzzer"
@@ -47,5 +42,5 @@ args = [
   "-snapshot",
   "-m", "1024M",
   "-bios",
-  "../u-boot-from-scratch-with-kasan/u-boot-clean/u-boot"
+  "${UBOOT_PATH}u-boot"
 ]

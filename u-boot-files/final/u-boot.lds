@@ -85,7 +85,6 @@ SECTIONS
 
 	. = ALIGN(8);
 
-
 	. = 0x80a00000;
 
 	.kasan_shadow_memory : {

@@ -1,5 +1,14 @@
-### Files patched / changed
+### Files to patch / change
 
+#### Dependencies: `coccinelle`
+
+##### `coccincelle`
+```bash
+sudo apt-get update
+sudo apt-get install coccinelle
+```
+
+##### Changes
 - git
     ```
         modified:   arch/riscv/cpu/u-boot.lds
@@ -158,4 +167,4 @@ The next entity that we have to be aware of, is the `KASAN` shadow offset, which
      |                                     |
      | ------ shadow memory offset ------- |
 
-So in our case, which is `0x70700000`, it is because 
+So in our case, which is `0x70700000`, it is because ...

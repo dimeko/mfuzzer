@@ -1,0 +1,12 @@
+#!/bin/bash
+
+if [ -z "$UBOOT_DIR" ]; then
+    echo "Error: UBOOT_DIR is not set or empty."
+    exit 1
+fi
+
+FILE=include/asm-generic/global_data.h
+FULL_FILE_PATH="${UBOOT_DIR}/${FILE}"
+
+cd "$(dirname "${BASH_SOURCE}")"
+spatch --in-place --sp-file patch.cocci $FULL_FILE_PATH

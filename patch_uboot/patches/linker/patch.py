@@ -40,7 +40,7 @@ insert_block = textwrap.dedent("""\
 last_brace_pos = content.rfind("}")
 
 if last_brace_pos == -1:
-    sys.exit(1)
+    raise Exception(f"bss section as given, was not found in {FULL_FILE_PATH}")
 
 new_content = content[:last_brace_pos] + insert_block + "\n}" + content[last_brace_pos+1:]
 

@@ -1,14 +1,24 @@
 [env]
-UBOOT_PATH = "../u-boot-original/u-boot-dimeko/"
+UBOOT_PATH = "../u-boot-original/u-boot/"
 KERNEL = "${UBOOT_PATH}/u-boot"
 
-[tasks.patch_uboot]
-command = "python3"
-args = [
-  "patch_uboot.py",
-]
+# [tasks.patch_uboot]
+# command = "python3"
+# args = [
+#   "patch_uboot.py",
+# ]
+
+# [tasks.config_uboot]
+# command = "make"
+# args = [
+#   "-C",
+#   "${UBOOT_PATH}",
+#   "qemu-riscv64_defconfig"
+# ]
+
 
 [tasks.build_uboot]
+# dependencies = ["config_uboot"]
 # dependencies = ["patch_uboot"]
 # first you have to run the necessary commands to generate the configuration
 # make CROSS_COMPILE=riscv64-linux-gnu- qemu-riscv64_defconfig

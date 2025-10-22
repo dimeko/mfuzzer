@@ -200,6 +200,7 @@ pub fn fuzz() {
     log::info!("corpus_dirs: {:?}", corpus_dirs);
     log::info!("objective_dir: {:?}", objective_dir);
     log::info!("MAX_INPUT_SIZE: {:?}", MAX_INPUT_SIZE);
+
     let mut elf_buffer = Vec::new();
     let elf = EasyElf::from_file(
         env::var("KERNEL").expect("KERNEL env not set"),
@@ -240,7 +241,6 @@ pub fn fuzz() {
     log::info!("reset_cpu @ {reset_cpu_breakpoint:#x}");
 
    let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
-
         let mut edges_observer = unsafe {
             HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
                 "edges",

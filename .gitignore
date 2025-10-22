@@ -10,3 +10,4 @@ notes.md
 kasan.c
 results/
 __target__backup
+gitignore/

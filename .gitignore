@@ -11,3 +11,4 @@ kasan.c
 results/
 __target__backup
 gitignore/
+mfuzzer.log

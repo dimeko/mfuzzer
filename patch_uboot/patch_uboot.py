@@ -42,7 +42,7 @@ def print_warning(msg: str):
     print(f"[!]     {msg}")
 
 def print_info(msg: str):
-    print(f"[info]  {msg}")
+    print(f"[i]  {msg}")
 
 def print_success(msg: str):
     print(f"[+]     {msg}")
@@ -135,7 +135,7 @@ def run():
     CUSTOM_FILES_DIR = args.custom_files
 
     if UBOOT_DIR is None:
-        print_error("UBOOT_DOR is empty")
+        print_error("UBOOT_DIR is empty")
         os._exit(1)
 
     UBOOT_DIR = os.path.abspath(UBOOT_DIR)

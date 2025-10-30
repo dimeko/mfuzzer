@@ -4,7 +4,7 @@ extern crate slog_term;
 extern crate slog_async;
 
 use clap::{Args, Parser, Subcommand};
-use slog::{info, o, Drain, Logger};
+use slog::{o, Drain, Logger};
 use std::{fs::OpenOptions, path::{Path, PathBuf}};
 
 mod fuzzer;
@@ -18,6 +18,13 @@ enum LoggingLevels {
     Warning,
     Error
 }
+
+#[derive(Clone, clap::ValueEnum)]
+enum FuzzingTargets {
+    FITParser,
+    UART
+}
+
 #[derive(Parser)]
 // the below line just takes the author, the version and the description (about) from the Cargo.toml
 #[command(author, version, about, long_about = None)]
@@ -42,9 +49,13 @@ enum Commands {
 
 #[derive(Args)]
 struct Fuzz {
+    /// logging level
+    #[arg(short, long)]
+    target: FuzzingTargets,
+
     /// What file to add
     #[arg(short, long, required=true)]
-    fit_image: String,
+    fit_image: PathBuf,
 
     /// initial corpus directory
     #[arg(short, long, required=true)]
@@ -84,14 +95,33 @@ fn create_stdout_logger() -> Logger {
     let drain = slog_term::CompactFormat::new(decorator).build().fuse();
     let drain = slog_async::Async::new(drain).build().fuse();
     let log = slog::Logger::root(drain, o!("version" => VERSION, "build" => "debug"));
+
     return log
 }
 
 pub fn main() {
+    let cli = Cli::parse();
     let flogger = create_file_logger();
-    let slogger = create_stdout_logger();   
-    let fuzzah = fuzzer::MFuzzer::new(slogger, flogger);
+    let slogger = create_stdout_logger();  
 
-    fuzzah.fuzz();
-    // let _ = fuzzer::fuzz();
+    match &cli.command {
+        Commands::Fuzz(cmd) => {
+            match cmd.target {
+                FuzzingTargets::FITParser => {
+                    let mfuzzer = fuzzer::MFuzzer::new(
+                        slogger, 
+                        flogger,
+                        cmd.corpus_dir.clone(),
+                        cmd.crashes_dir.clone(),
+                        cmd.initial_corpus_dir.clone(),
+                        cmd.fit_image.clone()
+                    );
+                    mfuzzer.fuzz();
+                },
+                FuzzingTargets::UART => {
+                    error!(slogger, "UART fuzzer is not configured");
+                }
+            }
+        }
+    }
 }

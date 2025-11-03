@@ -186,7 +186,7 @@ impl MFuzzer {
             .expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
         info!(self.slog, "reset_cpu @ {reset_cpu_breakpoint:#x}");
 
-    let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
+        let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
             let mut edges_observer = unsafe {
                 HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
                     "edges",
@@ -202,6 +202,7 @@ impl MFuzzer {
                 CmpLogModule::default(),
             );
 
+            info!(self.slog, "Collecting qemu arguments");
             let args: Vec<&str> = qemu_args.split(" ").collect();
             for a in args.iter() {
                 info!(self.slog, "args: {}", a);
@@ -511,7 +512,7 @@ impl MFuzzer {
                 i2s,
                 StdMutationalStage::new(mutator),
             );
-            debug!(self.flog, "Initializing monitor");
+            info!(self.flog, "Initializing monitor");
 
             // Create a QEMU in-process executor
             let mut executor = QemuExecutor::new(

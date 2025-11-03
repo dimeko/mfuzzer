@@ -1,6 +1,6 @@
 [env]
 UBOOT_PATH = "../u-boot-original/u-boot/"
-QEMU_ARGS = "-mointor null -nographic -M virt -snapshot -m 1024M -bios ${UBOOT_PATH}u-boot"
+QEMU_ARGS = "-nographic -M virt -snapshot -m 1024M -bios ${UBOOT_PATH}u-boot"
 KERNEL = "${UBOOT_PATH}/u-boot"
 
 
@@ -65,3 +65,4 @@ args = [
   "--fit-image",
   "./simple_booti_corpus/ffa2_header"
 ]
+

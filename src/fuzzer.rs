@@ -140,12 +140,12 @@ impl MFuzzer {
         let num_cores = cores.ids.len();
         let files_per_core = (num_files as f64 / num_cores as f64).ceil() as usize;
 
-        let qemu_args = env::var("QEMU_ARGS").expect("QEMU_ARGS env not set");
+        //let qemu_args = env::var("QEMU_ARGS").expect("QEMU_ARGS env not set");
 
         info!(self.slog, "corpus_dirs: {:?}", corpus_dirs); 
         info!(self.slog, "objective_dir: {:?}", objective_dir);
         info!(self.slog, "MAX_INPUT_SIZE: {:?}", MAX_INPUT_SIZE);
-        info!(self.slog, "QEMU_ARGS: {:?}", qemu_args);
+        //info!(self.slog, "QEMU_ARGS: {:?}", qemu_args);
 
         let mut elf_buffer = Vec::new();
         let elf = EasyElf::from_file(
@@ -203,7 +203,8 @@ impl MFuzzer {
             );
 
             info!(self.slog, "Collecting qemu arguments");
-            let args: Vec<&str> = qemu_args.split(" ").collect();
+            let qemu_args = vec!["-nographic", "-M", "virt", "-snapshot", "-m", "1024M", "-bios", "../u-boot-original/u-boot/u-boot"];
+            let args: Vec<&str> = qemu_args; //.split(" ").collect();
             for a in args.iter() {
                 info!(self.slog, "args: {}", a);
             }

@@ -44,6 +44,7 @@ use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple};
 use libafl_qemu::modules::CmpLogModule;
 use libafl_qemu::{ArchExtras, GuestAddr, GuestReg, QemuExitReason, QemuRWError, QemuShutdownCause, Regs};
 use libafl_qemu::{
+    config, config::QemuConfig,
     elf::EasyElf, GuestPhysAddr,
     command::{StdCommandManager},
     emu::Emulator,
@@ -64,7 +65,6 @@ const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
 use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE, MAX_EDGES_FOUND};
 
 fn get_emulator<C, ET, I, S>(
-    args: Vec<&str>,
     modules: ET,
 ) -> Result<
     Emulator<C, StdCommandManager<S>, StdEmulatorDriver, ET, I, S, FastSnapshotManager>,
@@ -76,9 +76,24 @@ where
     S: HasExecutions + Unpin,
 {
     // // Allow linux process address space addresses as feedback
+    //
     // modules.allow_address_range_all(LINUX_PROCESS_ADDRESS_RANGE);
+    let uboot_path = env::var("KERNEL").expect("KERNEL env not set");
+    let qemu_config = QemuConfig::builder()
+        .machine("virt")
+        .monitor(config::Monitor::Null)
+        .raw_options(format!("-m 1024M -bios {}", uboot_path))
+        .no_graphic(true)
+        .snapshot(true)
+        .drives([config::Drive::builder()
+            .interface(config::DriveInterface::None)
+            .format(config::DiskImageFileFormat::Qcow2)
+            .file(format!("./dummy.qcow2"))
+            .build()])
+       .build();
+
     Emulator::builder()
-        .qemu_parameters(args)
+        .qemu_parameters(qemu_config)
         .modules(modules)
         .build()
 }
@@ -202,14 +217,7 @@ impl MFuzzer {
                 CmpLogModule::default(),
             );
 
-            info!(self.slog, "Collecting qemu arguments");
-            let qemu_args = vec!["-nographic", "-M", "virt", "-snapshot", "-m", "1024M", "-bios", "../u-boot-original/u-boot/u-boot"];
-            let args: Vec<&str> = qemu_args; //.split(" ").collect();
-            for a in args.iter() {
-                info!(self.slog, "args: {}", a);
-            }
-
-            let emu = get_emulator(args, modules).expect("Could not create emulator");
+            let emu = get_emulator(modules).expect("Could not create emulator");
             let devices = emu.list_devices();
                 info!(self.slog, "Devices = {:?}", devices);
             let qemu = emu.qemu();

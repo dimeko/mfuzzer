@@ -147,7 +147,7 @@ def run():
         # prepare uboot git repo
         repo = Repo(UBOOT_DIR)
         # pull latest changes
-        repo.git.pull()
+        #repo.git.pull()
         # discard previous changes
         repo.git.checkout(".")
 

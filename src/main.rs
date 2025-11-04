@@ -103,7 +103,8 @@ pub fn main() {
     let cli = Cli::parse();
     let flogger = create_file_logger();
     let slogger = create_stdout_logger();  
-
+    
+    
     match &cli.command {
         Commands::Fuzz(cmd) => {
             match cmd.target {
@@ -116,10 +117,21 @@ pub fn main() {
                         cmd.initial_corpus_dir.clone(),
                         cmd.fit_image.clone()
                     );
-                    mfuzzer.fuzz();
+                    mfuzzer.fuzz_fit_image();
                 },
                 FuzzingTargets::UART => {
-                    error!(slogger, "UART fuzzer is not configured");
+                    let mfuzzer = fuzzer::MFuzzer::new(
+                        slogger, 
+                        flogger,
+                        cmd.corpus_dir.clone(),
+                        cmd.crashes_dir.clone(),
+                        cmd.initial_corpus_dir.clone(),
+                        cmd.fit_image.clone()
+                    );
+                    mfuzzer.fuzz_uart();
+                },
+                _ => {
+                    error!(slogger, "Target is not supported");
                 }
             }
         }

@@ -31,7 +31,7 @@ use libafl::{
     observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::{CalibrationStage, StdMutationalStage},
-    state::{HasCorpus, StdState},Error
+    state::{HasCorpus, StdState},Error,SerdeAny
 };
 use libafl::monitors::SimpleMonitor;
 use libafl::inputs::ResizableMutator;
@@ -39,7 +39,6 @@ use libafl::inputs::ResizableMutator;
 use libafl_bolts::os::unix_signals::Signal;
 use libafl_bolts::{generic_hash_std, AsSlice};
 use libafl_bolts::{
-    core_affinity::Cores,
     current_nanos,
     ownedref::OwnedMutSlice,
     rands::StdRand,
@@ -130,6 +129,8 @@ pub struct MFuzzer {
     initial_corpus_dir: PathBuf
 }
 
+type MState = StdState<InMemoryOnDiskCorpus<BytesInput>, BytesInput, StdRand, InMemoryOnDiskCorpus<BytesInput>>;
+
 impl MFuzzer {
     pub fn new(sl: Logger, fl: Logger, corpus_dir: PathBuf, crashes_dir: PathBuf, initial_corpus_dir: PathBuf, fit_image: PathBuf) -> MFuzzer {
         Self {
@@ -143,12 +144,28 @@ impl MFuzzer {
     }
 
     pub fn fuzz_uart(&self) {
+        info!(self.slog, "Fuzzing U-BOOT UART parser"); 
         let timeout = Duration::from_millis(2200);
         let corpus_dirs = [PathBuf::from(self.initial_corpus_dir.clone())];
         let objective_dir = PathBuf::from(self.crashes_dir.clone());
         let cores = Cores::from_cmdline("1-3").unwrap();
+
+        let mut elf_buffer = Vec::new();
+        let elf = EasyElf::from_file(
+            env::var("KERNEL").expect("KERNEL env not set"),
+            &mut elf_buffer,
+        )
+        .unwrap();
+
+        let kasan_bug_report_breakpoint = elf
+            .resolve_symbol(
+                    &env::var("kasan_manual_crash_breakpoint").unwrap_or_else(|_| "kasan_manual_crash_breakpoint".to_owned()),
+                    0,
+                )
+                .expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
+        info!(self.slog, "kasan_manual_crash_breakpoint @ {kasan_bug_report_breakpoint:#x}");
  
-        let mut run_client = |state: Option<_>, mut mgr, _client_description| {    
+        let mut run_client = |state: Option<_>, mut mgr: LlmpRestartingEventManager<(), BytesInput, MState, _, _>, _client_description| {    
             let mut edges_observer = unsafe {
                 HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
                     "edges",
@@ -164,10 +181,18 @@ impl MFuzzer {
                 CmpLogModule::default(),
             );
 
-            let emu = get_emulator(modules).expect("Could not create emulator");
+            let mut emu = get_emulator(modules).expect("Could not create emulator");
             let devices = emu.list_devices();
             info!(self.slog, "Devices = {:?}", devices);
-            let qemu = emu.qemu();
+            // let qemu = emu.qemu();
+            emu.add_breakpoint(
+            Breakpoint::with_command(
+                kasan_bug_report_breakpoint,
+                EndCommand::new(Some(ExitKind::Crash)).into(),
+                false,
+            ),
+            true,
+        );
             unsafe {
                 emu.start().unwrap();
             }
@@ -282,12 +307,16 @@ impl MFuzzer {
             .cores(&cores)
             .build()
             .launch() {
+
             Ok(()) => (),
+
             Err(Error::ShuttingDown) => debug!(self.flog, "Fuzzing stopped by user. Good bye."),
+
             Err(err) => panic!("Failed to run launcher: {err:?}"),
         }
     }
     pub fn fuzz_fit_image(&self) {   
+        info!(self.slog, "Fuzzing U-BOOT FIT parser"); 
         // ---------------------------------------------------------------
         let timeout = Duration::from_millis(2200);
         let corpus_dirs = PathBuf::from(self.initial_corpus_dir.clone());

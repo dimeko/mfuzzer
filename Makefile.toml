@@ -1,9 +1,6 @@
 [env]
-UBOOT_PATH = "../u-boot-original/u-boot/"
-QEMU_ARGS = "-nographic -M virt -snapshot -m 1024M -bios ${UBOOT_PATH}u-boot"
+UBOOT_PATH = "../u-boot-original/u-boot"
 KERNEL = "${UBOOT_PATH}/u-boot"
-
-
 
 [tasks.activate_venv]
 command = "source"
@@ -11,11 +8,13 @@ args = [
   "./patch_uboot/venv/bin/activate",
 ]
 
-[tasks.patch_uboot]
+[tasks.patch_uboot_uart]
 # dependencies = ["activate_venv"] 
 command = "./patch_uboot/venv/bin/python3"
 args = [
   "./patch_uboot/patch_uboot.py",
+  "--fuzzer-target",
+  "uart",
   "--patch-dir",
   "./patch_uboot/patches",
   "--uboot-dir",
@@ -23,6 +22,22 @@ args = [
   "--custom-files",
   "./patch_uboot/custom-uboot-files"
 ]
+
+[tasks.patch_uboot_fit]
+# dependencies = ["activate_venv"] 
+command = "./patch_uboot/venv/bin/python3"
+args = [
+  "./patch_uboot/patch_uboot.py",
+  "--fuzzer-target",
+  "fit",
+  "--patch-dir",
+  "./patch_uboot/patches",
+  "--uboot-dir",
+  "../u-boot-original/u-boot",
+  "--custom-files",
+  "./patch_uboot/custom-uboot-files"
+]
+
 
 [tasks.build_uboot]
 # dependencies = ["config_uboot"]
@@ -48,7 +63,7 @@ args = [
 [tasks.build]
 dependencies = ["build_uboot", "build_fuzzer"]
 
-[tasks.fuzz]
+[tasks.fuzz_fit]
 command = "./target/debug/mfuzzer"
 args = [
   "--log-level",
@@ -65,4 +80,24 @@ args = [
   "--fit-image",
   "./simple_booti_corpus/ffa2_header"
 ]
+
+[tasks.fuzz_uart]
+command = "./target/debug/mfuzzer"
+args = [
+  "--log-level",
+  "debug",
+  "fuzz",
+  "--target",
+  "uart",
+  "--initial-corpus-dir",
+  "./corpus",
+  "--crashes-dir",
+  "./results/crashes",
+  "--corpus-dir",
+  "./results/corpus",
+  "--fit-image",
+  "./simple_booti_corpus/ffa2_header"
+]
+
+
 

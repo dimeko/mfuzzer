@@ -11,6 +11,7 @@ mod fuzzer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Logging levels. The same logging level is used for both std and file loggers
 #[derive(Clone, clap::ValueEnum)]
 enum LoggingLevels {
     Debug,
@@ -19,6 +20,7 @@ enum LoggingLevels {
     Error
 }
 
+/// Currently supported fuzzing targets. Both targets are described in the paper
 #[derive(Clone, clap::ValueEnum)]
 enum FuzzingTargets {
     FITParser,

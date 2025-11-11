@@ -3,7 +3,6 @@ use slog::Logger;
 use std::path::PathBuf;
 use std::fs::{self, DirEntry, File};
 use slog::{warn};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use libafl::corpus::{HasCurrentCorpusId, Testcase};
 use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, SendExiting};
@@ -17,10 +16,10 @@ use libafl::executors::ShadowExecutor;
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
 use libafl::stages::ShadowTracingStage;
 use libafl::state::{HasCurrentTestcase, HasExecutions};
-// use binwalk::Binwalk;
+
 use std::{io, process};
 use libafl::{
-    corpus::{Corpus, InMemoryOnDiskCorpus,InMemoryCorpus, OnDiskCorpus},
+    corpus::{Corpus, InMemoryOnDiskCorpus},
     events::{SimpleEventManager},
     executors::ExitKind,
     feedback_or, feedback_or_fast,
@@ -31,7 +30,7 @@ use libafl::{
     observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::{CalibrationStage, StdMutationalStage},
-    state::{HasCorpus, StdState},Error,SerdeAny
+    state::{HasCorpus, StdState},Error
 };
 use libafl::monitors::SimpleMonitor;
 use libafl::inputs::ResizableMutator;
@@ -46,7 +45,7 @@ use libafl_bolts::{
     tuples::tuple_list,
 };
 
-use libafl_qemu::modules::utils::filters::{HasAddressFilter, HasAddressFilterTuple};
+use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple};
 use libafl_qemu::modules::CmpLogModule;
 use libafl_qemu::{
     ArchExtras,
@@ -66,18 +65,17 @@ use libafl_qemu::{
     emu::Emulator,
     executor::QemuExecutor,
     modules::{edges::StdEdgeCoverageModule, EmulatorModuleTuple},
-    EmulatorDriverResult, FastSnapshotManager, QemuInitError, StdEmulatorDriver
+    FastSnapshotManager, QemuInitError, StdEmulatorDriver
 };
 use libafl_targets::{edges_map_mut_ptr, CmpLogObserver, EDGES_MAP_DEFAULT_SIZE};
-// use libafl_qemu::func_backdoor_hook_wrapper
+
 const MAX_INPUT_SIZE: usize = 1024 * 1024 * 1024 * 10;
+
+/// On U-BOOT FIT parser methodology, the inputs are all on the BOOTM_FIT_IMAGE_ADDR.
+/// That address then is used by U-BOOT to load the booting image (test input) on every execution
 const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
 
 use libafl_targets::{MAX_EDGES_FOUND};
-// const INITIAL_IMAGE_TO_LOAD: &'static str = "./booti_corpus/ffa.itb";
-// const CORPUS_DIR: &'static str = "./corpus"; 
-// const INITIAL_IMAGE_TO_LOAD: &'static str = "./simple_booti_corpus/ffa2_header";
-
 fn get_emulator<C, ET, I, S>(
     modules: ET,
 ) -> Result<
@@ -89,9 +87,6 @@ where
     I: HasTargetBytes + Unpin,
     S: HasExecutions + Unpin,
 {
-    // // Allow linux process address space addresses as feedback
-    //
-    // modules.allow_address_range_all(LINUX_PROCESS_ADDRESS_RANGE);
     let uboot_path = env::var("KERNEL").expect("KERNEL env not set");
     let qemu_config = QemuConfig::builder()
         .machine("virt")
@@ -120,6 +115,7 @@ fn format_execution_output_message(inhash: String, inoff: &str, execution_msg: S
     )
 }
 
+/// MFuzzer is the main fuzzer that bootstraps, configres and runs the fzz tests
 pub struct MFuzzer {
     slog: Logger,
     flog: Logger,
@@ -132,6 +128,7 @@ pub struct MFuzzer {
 type MState = StdState<InMemoryOnDiskCorpus<BytesInput>, BytesInput, StdRand, InMemoryOnDiskCorpus<BytesInput>>;
 
 impl MFuzzer {
+    // -------------------------------------------------------------------------------------------
     pub fn new(sl: Logger, fl: Logger, corpus_dir: PathBuf, crashes_dir: PathBuf, initial_corpus_dir: PathBuf, fit_image: PathBuf) -> MFuzzer {
         Self {
             slog: sl,
@@ -143,13 +140,18 @@ impl MFuzzer {
         }
     }
 
+    // -------------------------------------------------------------------------------------------
     pub fn fuzz_uart(&self) {
         info!(self.slog, "Fuzzing U-BOOT UART parser"); 
+        // ----------------------------------------------------
+        // Prepare the files and folders that will be needed later
         let timeout = Duration::from_millis(2200);
         let corpus_dirs = [PathBuf::from(self.initial_corpus_dir.clone())];
         let objective_dir = PathBuf::from(self.crashes_dir.clone());
         let cores = Cores::from_cmdline("1-3").unwrap();
+        // ----------------------------------------------------
 
+        // Load the U-BOOT binary
         let mut elf_buffer = Vec::new();
         let elf = EasyElf::from_file(
             env::var("KERNEL").expect("KERNEL env not set"),
@@ -157,6 +159,7 @@ impl MFuzzer {
         )
         .unwrap();
 
+        // Set a breakpoint to memory bugs found with KAsan
         let kasan_bug_report_breakpoint = elf
             .resolve_symbol(
                     &env::var("kasan_manual_crash_breakpoint").unwrap_or_else(|_| "kasan_manual_crash_breakpoint".to_owned()),
@@ -165,7 +168,10 @@ impl MFuzzer {
                 .expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
         info!(self.slog, "kasan_manual_crash_breakpoint @ {kasan_bug_report_breakpoint:#x}");
  
-        let mut run_client = |state: Option<_>, mut mgr: LlmpRestartingEventManager<(), BytesInput, MState, _, _>, _client_description| {    
+        // Prepare the execution client
+        let mut run_client = |_: Option<_>,  _: LlmpRestartingEventManager<(), BytesInput, MState, _, _>, _client_description| {    
+            // Observes the code block limits of the current fuzzing state. The more code blocks are run the more
+            // adges have been observed
             let mut edges_observer = unsafe {
                 HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
                     "edges",
@@ -174,14 +180,13 @@ impl MFuzzer {
                 ))
                 .track_indices()
             };
-                    // Choose modules to use
-            let modules = tuple_list!(StdEdgeCoverageModule::builder()
-                .map_observer(edges_observer.as_mut())
-                .build().expect("Could not create modules"),
+            // Modules to be laoded in the emulator
+            let emulator_modules = tuple_list!(
+                StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
                 CmpLogModule::default(),
             );
 
-            let mut emu = get_emulator(modules).expect("Could not create emulator");
+            let mut emu = get_emulator(emulator_modules).expect("Could not create emulator");
             let devices = emu.list_devices();
             info!(self.slog, "Devices = {:?}", devices);
             // let qemu = emu.qemu();
@@ -197,15 +202,10 @@ impl MFuzzer {
                 emu.start().unwrap();
             }
             let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>,
-                        state: &mut _,
+                        _: &mut _,
                         input: &BytesInput| unsafe {
-                    // println!("input: {:?}", input);
-
-                    // let mut _in = input.as_ref();
-                    // _in.as_mut_ptr();
                     let mut new_byte_in = input.clone();
                     new_byte_in.extend([13].iter());
-                        // _in.extend([13].iter());
                     emulator.run(&new_byte_in).unwrap().try_into().unwrap()
             };
             let time_observer = TimeObserver::new("time");
@@ -315,6 +315,8 @@ impl MFuzzer {
             Err(err) => panic!("Failed to run launcher: {err:?}"),
         }
     }
+
+    // -------------------------------------------------------------------------------------------
     pub fn fuzz_fit_image(&self) {   
         info!(self.slog, "Fuzzing U-BOOT FIT parser"); 
         // ---------------------------------------------------------------

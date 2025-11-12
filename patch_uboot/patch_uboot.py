@@ -80,61 +80,43 @@ def patch_uboot_files():
         else:
             print_success(f"Success use patch {dir}")
 
-def copy_custom_files():
-    custom_files_dir = os.listdir(f"{CUSTOM_FILES_DIR}/generic")
-    target_files_dir = []
-    try:
-        target_files_dir = os.listdir(f"{CUSTOM_FILES_DIR}/{FUZZER_TARGET}")
-    except Exception as e:
-        print_error(f"Error listing fuzzer target dir: {e}")
 
+def _copy_custom_files_from_folder(folder_name: str):
+    custom_files_dir = os.listdir(f"{CUSTOM_FILES_DIR}/{folder_name}")
     locations = {}
     for f in custom_files_dir:
         if f == "locations":
-            locations_file_path = f"{CUSTOM_FILES_DIR}/generic/{f}"
+            locations_file_path = f"{CUSTOM_FILES_DIR}/{folder_name}/{f}"
             with open(locations_file_path, "r") as loc_file:
                 for loc in loc_file.readlines():
                     mapping = loc.split(":")
                     if len(mapping) == 2:
-                        locations[mapping[0]] = mapping[1] if \
+                        locations[mapping[0]] = (mapping[1] if \
                                                 mapping[1][-1] == "/" else \
-                                                mapping[1] + "/"
+                                                mapping[1] + "/").replace("\n", "")
                     else:
                         print_error(f"Error mapping line: {loc}")
                 loc_file.close()
             break
-    for k, v in locations.items():
-        custom_file_path = os.path.join(CUSTOM_FILES_DIR,"generic",k)
-        original_file = os.path.join(UBOOT_DIR,v,k)
-        if os.path.isfile(custom_file_path) and os.path.isfile(original_file):
-            shutil.copy(custom_file_path, original_file)
-            print_success(f"File {custom_file_path} was copied successfuly to {original_file}")
-        else:
-            print_error(f"Error copying file to U-BOOT. {custom_file_path} or {original_file} do not exist")
 
-    for f in target_files_dir:
-        if f == "locations":
-            locations_file_path = f"{CUSTOM_FILES_DIR}/{FUZZER_TARGET}/{f}"
-            with open(locations_file_path, "r") as loc_file:
-                for loc in loc_file.readlines():
-                    mapping = loc.split(":")
-                    if len(mapping) == 2:
-                        locations[mapping[0]] = mapping[1] if \
-                                                mapping[1][-1] == "/" else \
-                                                mapping[1] + "/"
-                    else:
-                        print_error(f"Error mapping line: {loc}")
-                loc_file.close()
-            break
     for k, v in locations.items():
-        custom_file_path = os.path.join(CUSTOM_FILES_DIR,FUZZER_TARGET,k)
+        custom_file_path = os.path.join(CUSTOM_FILES_DIR,folder_name,k)
         original_file = os.path.join(UBOOT_DIR,v,k)
-        if os.path.isfile(custom_file_path) and os.path.isfile(original_file):
+        if os.path.isfile(custom_file_path):
+            if not os.path.isfile(original_file):
+                f = open(original_file, "w")
+                f.close()
             shutil.copy(custom_file_path, original_file)
             print_success(f"File {custom_file_path} was copied successfuly to {original_file}")
         else:
-            print_error(f"Error copying file to U-BOOT. {custom_file_path} or {original_file} do not exist")
-    
+            print_error(f"Error copying file to U-BOOT. {custom_file_path} does not exist")
+
+def copy_custom_files():
+    try:
+        _copy_custom_files_from_folder("generic")
+        _copy_custom_files_from_folder(FUZZER_TARGET)
+    except Exception as e:
+        print_error(f"Something wrong copying custom files: {e}")
 
 def add_kasan_build_flags():
     for file_path in FILES_TO_BUILD_WITH_KASAN:
@@ -197,6 +179,7 @@ def run():
         #repo.git.pull()
         # discard previous changes
         repo.git.checkout(".")
+        repo.git.clean("-fd")
 
         config_uboot()
 

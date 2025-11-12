@@ -3,6 +3,8 @@ extern crate slog;
 extern crate slog_term;
 extern crate slog_async;
 
+#[warn(unreachable_patterns)]
+
 use clap::{Args, Parser, Subcommand};
 use slog::{o, Drain, Logger};
 use std::{fs::OpenOptions, path::{Path, PathBuf}};
@@ -131,9 +133,6 @@ pub fn main() {
                         cmd.fit_image.clone()
                     );
                     mfuzzer.fuzz_uart();
-                },
-                _ => {
-                    error!(slogger, "Target is not supported");
                 }
             }
         }

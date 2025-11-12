@@ -13,3 +13,4 @@ __target__backup
 gitignore/
 mfuzzer.log
 .vscode
+dummy.qcow2

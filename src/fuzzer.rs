@@ -47,10 +47,7 @@ use libafl_bolts::{
 use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple};
 use libafl_qemu::modules::CmpLogModule;
 use libafl_qemu::{
-    QemuExitReason,
-    QemuRWError,
-    QemuShutdownCause,
-    Regs
+    ArchExtras, GuestAddr, GuestReg, QemuExitReason, QemuRWError, QemuShutdownCause, Regs
 };
 
 use libafl_qemu::{
@@ -277,13 +274,7 @@ impl MFuzzer {
             let tracing = ShadowTracingStage::new();
 
             let calibration_feedback = MaxMapFeedback::new(&edges_observer);
-            let mut stages: (
-                CalibrationStage<_, _, _, _, _>,
-                (ShadowTracingStage<_, _, _, _, _, _>,
-                    (
-                        StdMutationalStage<_, _, _, _,
-                        HavocScheduledMutator<(I2SRandReplaceBinonly, ())>, _, _>,
-                        (StdMutationalStage<_, _, _, _, HavocScheduledMutator<_>, _, _>, ())))) = tuple_list!(
+            let mut stages = tuple_list!(
                 CalibrationStage::new(&calibration_feedback),
                 tracing,
                 // StdMutationalStage::new(token_mutator)
@@ -293,7 +284,6 @@ impl MFuzzer {
             info!(self.slog, "Initializing monitor");
 
             let monitor = SimpleMonitor::new(|s| println!("{s}"));
-
             let mut mgr = SimpleEventManager::new(monitor);
 
             // Create a QEMU in-process executor
@@ -355,7 +345,7 @@ impl MFuzzer {
     pub fn fuzz_fit_image(&self) {   
         info!(self.slog, "Fuzzing U-BOOT FIT parser"); 
         // ---------------------------------------------------------------
-        let timeout = Duration::from_millis(2200);
+        let timeout = Duration::from_millis(1000);
         let corpus_dirs = PathBuf::from(self.initial_corpus_dir.clone());
         let objective_dir = PathBuf::from(self.crashes_dir.clone());
         let cores = Cores::from_cmdline("1-3").unwrap();
@@ -433,7 +423,7 @@ impl MFuzzer {
         // Create the execution client
         let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
             // Observes the code block limits of the current fuzzing state. The more code blocks are run the more
-            // adges have been observed
+            // edges have been observed
             let mut edges_observer = unsafe {
                 HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
                     "edges",
@@ -484,6 +474,12 @@ impl MFuzzer {
             // -----------------------------------------------------------------------------------------
 
             // Set the rest of the breakpoints that will catch potential crashes
+            let pc: GuestReg = qemu.read_reg(Regs::Pc).unwrap();
+            info!(self.slog, "Break at {pc:#x}");
+            let ret_addr: GuestAddr = qemu.read_return_address().unwrap();
+            info!(self.slog, "Return address = {ret_addr:#x}");
+
+            qemu.set_breakpoint(ret_addr);
             qemu.set_breakpoint(kasan_bug_report_breakpoint);
             qemu.set_breakpoint(reset_cpu_breakpoint);
             qemu.set_breakpoint(do_reset_breakpoint);
@@ -497,7 +493,9 @@ impl MFuzzer {
             let mut harness =
                 |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
                     let qemu = emulator.qemu();
-                    let target = input.target_bytes();
+                    let new_byte_in = input.clone();
+
+                    let target = new_byte_in.target_bytes();
                     let buf = target.as_slice();
 
                     let mut execution_output_message = String::new();
@@ -528,20 +526,17 @@ impl MFuzzer {
                                 Signal::SigInterrupt,
                             ))) => process::abort(),
                             Ok(QemuExitReason::Crash) => {
-                                debug!(self.flog, "Crash crashed!");
-                                warn!(self.slog, "Crash crashed!");
+                                warn!(self.flog, "Crash crashed!");
                                 execution_output_message.push_str(" -> crash ");
                                 ret = ExitKind::Crash;
                             },
                             Ok(QemuExitReason::SyncExit) => {
-                                debug!(self.flog, "SyncExit crashed!");
-                                warn!(self.slog, "SyncExit crashed!");
+                                warn!(self.flog, "SyncExit crashed!");
                                 execution_output_message.push_str(" -> sync_exit ");
                                 ret = ExitKind::Crash;
                             },
                             Ok(QemuExitReason::Timeout) => {
-                                debug!(self.flog, "Timeout crashed!");
-                                warn!(self.slog, "Timeout crashed!");
+                                warn!(self.flog, "Timeout crashed!");
                                 execution_output_message.push_str(" -> timeout ");
                                 ret = ExitKind::Ok;
                             },
@@ -571,15 +566,18 @@ impl MFuzzer {
                                     debug!(self.flog, "program counter: {:#x}", pc.clone().unwrap());
                                     if (kasan_bug_report_breakpoint-9..kasan_bug_report_breakpoint+9).contains(pc.as_ref().unwrap_or(&0)) {
                                         warn!(self.slog, "kasan_bug_report_bp, input {}", input_hash);
-                                        execution_output_message.push_str(" -> kasan_bug_report_bp ");
+                                        execution_output_message.push_str(format!(" -> kasan_bug_report_bp: {:#x}", kasan_bug_report_breakpoint).as_str());
+                                        true
+                                    }  else if (ret_addr-9..ret_addr+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                        execution_output_message.push_str(format!(" -> ret_addr: {:#x}", ret_addr).as_str());
                                         true
                                     } else if (reset_cpu_breakpoint-9..reset_cpu_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
                                         warn!(self.slog, "reset_cpu_breakpoint, input {}", input_hash);
-                                        execution_output_message.push_str(" -> reset_cpu_breakpoint ");
+                                        execution_output_message.push_str(format!(" -> reset_cpu_breakpoint: {:#x}", reset_cpu_breakpoint).as_str());
                                         true
                                     } else if (do_reset_breakpoint-9..do_reset_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
                                         warn!(self.slog, "do_reset_breakpoint, input {}", input_hash);
-                                        execution_output_message.push_str(" -> do_reset_breakpoint ");
+                                        execution_output_message.push_str(format!(" -> do_reset_breakpoint: {:#x}", do_reset_breakpoint).as_str());
                                         true
                                     } else {
                                         false
@@ -599,7 +597,11 @@ impl MFuzzer {
                                         warn!(self.slog, "Reached until reset_cpu return: {:#x} and input {}", addr, input_hash);
                                         execution_output_message.push_str(" -> memory reset_cpu ");
                                         ExitKind::Ok
-                                    } else if addr == do_reset_breakpoint {
+                                    } else if addr == ret_addr {
+                                        debug!(self.flog, "Reached until bootm return: {:#x}", addr);
+                                        execution_output_message.push_str(" -> memory bootm return ");
+                                        ExitKind::Ok
+                                    }   else if addr == do_reset_breakpoint {
                                         debug!(self.flog, "Reached until do_reset return: {:#x}", addr);
                                         warn!(self.slog, "Reached until do_reset return: {:#x} and input {}", addr, input_hash);
                                         execution_output_message.push_str(" -> memory do_reset ");
@@ -635,12 +637,12 @@ impl MFuzzer {
                                                 execution_output_message.push_str(format!(" -> execution {}", counter).as_str());
 
                                                 debug!(self.flog, "metadata file name: {:#x}", input_hash);
-                                                let bbbuf = format_execution_output_message(
+                                                let final_dbg_string = format_execution_output_message(
                                                 format!("{:#x}",input_hash),
                                                 format!("{:#x}", BOOTM_FIT_IMAGE_ADDR).as_str(),
                                                 execution_output_message
                                                 );
-                                                match f.write(bbbuf.as_bytes()) {
+                                                match f.write(final_dbg_string.as_bytes()) {
                                                     Ok(r) => {
                                                         debug!(self.flog, "new interesting test case saved. Saved {} bytes", r);
                                                     },

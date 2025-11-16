@@ -1,3 +1,4 @@
+use libafl::stages::mutational::MultiMutationalStage;
 use slog::Logger;
 use std::path::PathBuf;
 use std::fs::{self, DirEntry, File};
@@ -13,7 +14,7 @@ use std::{env};
 use core::time::Duration;
 use libafl::executors::ShadowExecutor;
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
-use libafl::stages::ShadowTracingStage;
+use libafl::stages::{ColorizationStage, ShadowTracingStage, Stage, colorization};
 use libafl::state::{HasCurrentTestcase, HasExecutions};
 
 use std::{io, process};
@@ -25,7 +26,7 @@ use libafl::{
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
-    mutators::{havoc_mutations::havoc_mutations},
+    mutators::{havoc_mutations::havoc_mutations, AflppRedQueen},
     observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::{CalibrationStage, StdMutationalStage},
@@ -262,13 +263,13 @@ impl MFuzzer {
             //      ByteIncMutator,
             //      ByteDecMutator,
             //      ByteNegMutator,
-            let mutator = HavocScheduledMutator::new(
+            let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(
                 havoc_mutations()
-            );
+            ));
 
-            let i2s = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
-                I2SRandReplaceBinonly::new()
-            )));    
+            // let i2s_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
+            //     I2SRandReplaceBinonly::new()
+            // )));    
 
             let cmplog_observer = CmpLogObserver::new("cmplog", true);
             let tracing = ShadowTracingStage::new();
@@ -277,9 +278,8 @@ impl MFuzzer {
             let mut stages = tuple_list!(
                 CalibrationStage::new(&calibration_feedback),
                 tracing,
-                // StdMutationalStage::new(token_mutator)
-                i2s,
-                StdMutationalStage::new(mutator),
+                havoc_mutator,
+                // i2s_mutator,
             );            
             info!(self.slog, "Initializing monitor");
 
@@ -564,18 +564,18 @@ impl MFuzzer {
                             ret = match pcs
                                 .find(|pc| {
                                     debug!(self.flog, "program counter: {:#x}", pc.clone().unwrap());
-                                    if (kasan_bug_report_breakpoint-9..kasan_bug_report_breakpoint+9).contains(pc.as_ref().unwrap_or(&0)) {
+                                    if kasan_bug_report_breakpoint == pc.clone().unwrap() {
                                         warn!(self.slog, "kasan_bug_report_bp, input {}", input_hash);
                                         execution_output_message.push_str(format!(" -> kasan_bug_report_bp: {:#x}", kasan_bug_report_breakpoint).as_str());
                                         true
-                                    }  else if (ret_addr-9..ret_addr+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    }  else if ret_addr == pc.clone().unwrap() {
                                         execution_output_message.push_str(format!(" -> ret_addr: {:#x}", ret_addr).as_str());
                                         true
-                                    } else if (reset_cpu_breakpoint-9..reset_cpu_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    } else if reset_cpu_breakpoint == pc.clone().unwrap() {
                                         warn!(self.slog, "reset_cpu_breakpoint, input {}", input_hash);
                                         execution_output_message.push_str(format!(" -> reset_cpu_breakpoint: {:#x}", reset_cpu_breakpoint).as_str());
                                         true
-                                    } else if (do_reset_breakpoint-9..do_reset_breakpoint+9).contains(pc.as_ref().unwrap_or(&0))  {
+                                    } else if do_reset_breakpoint == pc.clone().unwrap() {
                                         warn!(self.slog, "do_reset_breakpoint, input {}", input_hash);
                                         execution_output_message.push_str(format!(" -> do_reset_breakpoint: {:#x}", do_reset_breakpoint).as_str());
                                         true
@@ -733,21 +733,24 @@ impl MFuzzer {
             let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
             // Setup an havoc mutator with a mutational stage
-            let mutator = HavocScheduledMutator::new(havoc_mutations());
-            let i2s = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
+            // let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
+            // let redqueen_mut = MultiMutationalStage::new(AflppRedQueen::new());
+            // let colorization = ColorizationStage::new(&edges_observer);
+            let i2s_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
                 I2SRandReplaceBinonly::new()
             )));
-
+            
+            
             let cmplog_observer = CmpLogObserver::new("cmplog", true);
             let tracing = ShadowTracingStage::new();
-
+            
             let calibration_feedback = MaxMapFeedback::new(&edges_observer);
             let mut stages = tuple_list!(
                 CalibrationStage::new(&calibration_feedback),
                 tracing,
-                // StdMutationalStage::new(token_mutator)
-                i2s,
-                StdMutationalStage::new(mutator),
+                i2s_mutator,
+                // redqueen_mut
+                // havoc_mutator,
             );
             info!(self.flog, "Initializing monitor");
 

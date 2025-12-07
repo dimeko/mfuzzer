@@ -10,6 +10,7 @@ use slog::{o, Drain, Logger};
 use std::{fs::OpenOptions, path::{Path, PathBuf}};
 
 mod fuzzer;
+mod fit_parser;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -106,9 +107,7 @@ fn create_stdout_logger() -> Logger {
 pub fn main() {
     let cli = Cli::parse();
     let flogger = create_file_logger();
-    let slogger = create_stdout_logger();  
-    
-    
+    let slogger = create_stdout_logger();    
     match &cli.command {
         Commands::Fuzz(cmd) => {
             match cmd.target {

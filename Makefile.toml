@@ -72,13 +72,13 @@ args = [
   "--target",
   "fit-parser",
   "--initial-corpus-dir",
-  "./corpus",
+  "./simple_booti_corpus",
   "--crashes-dir",
   "./results/crashes",
   "--corpus-dir",
   "./results/corpus",
   "--fit-image",
-  "./simple_booti_corpus/ffa2_header"
+  "./booti_corpus/ffa2.itb"
 ]
 
 [tasks.fuzz_uart]

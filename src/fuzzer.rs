@@ -1,4 +1,5 @@
-use libafl::stages::mutational::MultiMutationalStage;
+use libafl_bolts::rands::RomuDuoJrRand;
+use fast_rands::Rand;
 use slog::Logger;
 use std::path::PathBuf;
 use std::fs::{self, DirEntry, File};
@@ -14,8 +15,8 @@ use std::{env};
 use core::time::Duration;
 use libafl::executors::ShadowExecutor;
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
-use libafl::stages::{ColorizationStage, ShadowTracingStage, Stage, colorization};
-use libafl::state::{HasCurrentTestcase, HasExecutions};
+use libafl::stages::{ShadowTracingStage};
+use libafl::state::{HasCurrentTestcase, HasExecutions, HasRand};
 
 use std::{io, process};
 use libafl::{
@@ -26,7 +27,7 @@ use libafl::{
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
-    mutators::{havoc_mutations::havoc_mutations, AflppRedQueen},
+    mutators::{havoc_mutations::havoc_mutations},
     observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::{CalibrationStage, StdMutationalStage},
@@ -68,8 +69,12 @@ const MAX_INPUT_SIZE: usize = 1024 * 1024 * 1024 * 10;
 /// On U-BOOT FIT parser methodology, the inputs are all on the BOOTM_FIT_IMAGE_ADDR.
 /// That address then is used by U-BOOT to load the booting image (test input) on every execution
 const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
+const TEST_CASES_LOG: &'static str = "./results/testcase_to_offsets.txt";
 
 use libafl_targets::{MAX_EDGES_FOUND};
+
+use crate::fit_parser::FitImage;
+
 fn create_emulator<C, ET, I, S>(
     modules: ET,
 ) -> Result<
@@ -343,7 +348,7 @@ impl MFuzzer {
 
     // -------------------------------------------------------------------------------------------
     pub fn fuzz_fit_image(&self) {   
-        info!(self.slog, "Fuzzing U-BOOT FIT parser"); 
+        info!(self.flog, "Fuzzing U-BOOT FIT parser"); 
         // ---------------------------------------------------------------
         let timeout = Duration::from_millis(1000);
         let corpus_dirs = PathBuf::from(self.initial_corpus_dir.clone());
@@ -382,8 +387,7 @@ impl MFuzzer {
         let elf = EasyElf::from_file(
             env::var("KERNEL").expect("KERNEL env not set"),
             &mut elf_buffer,
-        )
-        .unwrap();
+        ).unwrap();
 
         // --------------------------------------------------------------------------------------------------------
         // Setup breakpoints
@@ -418,6 +422,14 @@ impl MFuzzer {
             )
             .expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
         info!(self.slog, "reset_cpu @ {reset_cpu_breakpoint:#x}");
+
+        let bootbreakpointbreakpoint = elf
+            .resolve_symbol(
+                &env::var("bootbreakpoint").unwrap_or_else(|_| "bootbreakpoint".to_owned()),
+                0,
+            )
+            .expect("Symbol or env bootbreakpointbreakpoint not found") as GuestPhysAddr;
+        info!(self.slog, "bootbreakpointbreakpoint @ {bootbreakpointbreakpoint:#x}");
         // --------------------------------------------------------------------------------------------------------
 
         // Create the execution client
@@ -471,6 +483,8 @@ impl MFuzzer {
 
             info!(self.slog, "Loading FIT image to emulator");
             qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
+            info!(self.slog, "Loading FIT image node offsets");
+            let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
             // -----------------------------------------------------------------------------------------
 
             // Set the rest of the breakpoints that will catch potential crashes
@@ -483,6 +497,7 @@ impl MFuzzer {
             qemu.set_breakpoint(kasan_bug_report_breakpoint);
             qemu.set_breakpoint(reset_cpu_breakpoint);
             qemu.set_breakpoint(do_reset_breakpoint);
+            // qemu.set_breakpoint(bootbreakpointbreakpoint);
 
             let mut counter = 0;
             let snap = qemu.create_fast_snapshot(true);
@@ -513,10 +528,20 @@ impl MFuzzer {
                     };
                     let input_hash = generic_hash_std(input);
 
+                    let mut rand_instance: RomuDuoJrRand = *state.rand_mut();
+                    let random_offset = rand_instance.choose(fit_image.get_offs()).unwrap();
+                    execution_output_message.push_str(format!(" -> offset {:>10?}", random_offset).as_str());
+
                     debug!(self.slog, "input buf: {:?}", String::from_utf8_lossy(buf));
                     unsafe {
                         // Write the input to the address that U-BOOT is going to load the kernel image from
-                        qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , buf).unwrap();
+                        match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (12108008 as u64) , buf) {
+                            Err(_e) => {
+                                execution_output_message.push_str(" -> panic ");
+                                process::abort();
+                            },
+                            _ => {}
+                        };
                         match qemu.run() {
                             Ok(QemuExitReason::Breakpoint(_b)) => {
                                 warn!(self.slog, "Breakpoint hit: {:?}", _b); 
@@ -560,7 +585,7 @@ impl MFuzzer {
                             });
 
                         // If breakpoint was hit let's find which was this breakpoint
-                        if breakpoint_hit {        
+                        if breakpoint_hit {     
                             ret = match pcs
                                 .find(|pc| {
                                     debug!(self.flog, "program counter: {:#x}", pc.clone().unwrap());
@@ -578,6 +603,10 @@ impl MFuzzer {
                                     } else if do_reset_breakpoint == pc.clone().unwrap() {
                                         warn!(self.slog, "do_reset_breakpoint, input {}", input_hash);
                                         execution_output_message.push_str(format!(" -> do_reset_breakpoint: {:#x}", do_reset_breakpoint).as_str());
+                                        true
+                                    } else if bootbreakpointbreakpoint == pc.clone().unwrap() {
+                                        warn!(self.slog, "bootbreakpointbreakpoint, input {}", input_hash);
+                                        execution_output_message.push_str(format!(" -> bootbreakpointbreakpoint: {:#x}", bootbreakpointbreakpoint).as_str());
                                         true
                                     } else {
                                         false
@@ -601,12 +630,17 @@ impl MFuzzer {
                                         debug!(self.flog, "Reached until bootm return: {:#x}", addr);
                                         execution_output_message.push_str(" -> memory bootm return ");
                                         ExitKind::Ok
-                                    }   else if addr == do_reset_breakpoint {
+                                    } else if addr == do_reset_breakpoint {
                                         debug!(self.flog, "Reached until do_reset return: {:#x}", addr);
                                         warn!(self.slog, "Reached until do_reset return: {:#x} and input {}", addr, input_hash);
                                         execution_output_message.push_str(" -> memory do_reset ");
                                         ExitKind::Ok
-                                    } else {
+                                    }  else if addr == bootbreakpointbreakpoint{
+                                        debug!(self.flog, "Reached until kernel load: {:#x}", addr);
+                                        warn!(self.slog, "Reached until kernel load: {:#x} and input {}", addr, input_hash);
+                                        execution_output_message.push_str(" -> memory bootbreakpointbreakpoint ");
+                                        ExitKind::Ok
+                                    }else {
                                         execution_output_message.push_str(" -> should not reach here, no bp was hit ");
                                         debug!(self.flog, "No breakpoint was hit");
                                         ExitKind::Ok
@@ -626,7 +660,7 @@ impl MFuzzer {
 
                         // Write a single line of the events taht took place in the current executioin to the file testcase_to_offsets.txt
                         // TODO: make the file name dynamic, specified by the user
-                        match fs::OpenOptions::new().create(true).append(true).open("./results/testcase_to_offsets.txt") {
+                        match fs::OpenOptions::new().create(true).append(true).open(TEST_CASES_LOG) {
                             Ok(mut f) => {
                                 match current_testcase {
                                     Some(_) => {

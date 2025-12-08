@@ -1,8 +1,13 @@
 use fast_rands::{Rand, RomuDuoJrRand};
 use libafl::corpus::ondisk::OnDiskMetadataFormat;
+use libafl::feedbacks::{Feedback, FeedbackLogic, StateInitializer};
+use libafl::observers::ValueObserver;
 use libafl::{HasMetadata, HasNamedMetadata};
+use libafl_bolts::ownedref::OwnedRef;
 use libafl_bolts::tuples::Append;
 use slog::Logger;
+use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::fs::{self, DirEntry, File};
 use slog::{warn};
@@ -40,7 +45,7 @@ use libafl::monitors::SimpleMonitor;
 use libafl::inputs::{ResizableMutator};
 
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::{generic_hash_std, AsSlice};
+use libafl_bolts::{AsSlice, Named, generic_hash_std};
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
@@ -84,6 +89,81 @@ struct FitImageInputOffsetMeta {
 }
 libafl_bolts::impl_serdeany!(FitImageInputOffsetMeta);
 
+// ========================================================== OffsetMetadataFeedback ========================================================== // 
+
+#[derive(Debug)]
+struct OffsetMetadataFeedback<FL> {
+    offset: usize,
+    name: Cow<'static, str>,
+    phantom: PhantomData<FL>,
+}
+
+impl<FL> Named for OffsetMetadataFeedback<FL> {
+    fn name(&self) -> &Cow<'static, str> {
+        &self.name
+    }
+}
+
+impl<FL, S> StateInitializer<S> for OffsetMetadataFeedback<FL>
+{
+    fn init_state(&mut self, state: &mut S) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+
+impl<FL> OffsetMetadataFeedback<FL>
+where
+    FL: FeedbackLogic,
+{
+    /// Create a new combined feedback
+    pub fn new(off: usize) -> Self {
+        let name = Cow::from(format!(
+            "{} {}",
+            FL::name(),
+            off
+        ));
+        Self {
+            offset: off,
+            name,
+            phantom: PhantomData,
+        }
+    }
+}
+
+impl<FL, EM, I, OT, S> Feedback<EM, I, OT, S> for OffsetMetadataFeedback<FL>
+where
+    FL: FeedbackLogic,
+{
+    fn is_interesting(
+        &mut self,
+        _state: &mut S,
+        _manager: &mut EM,
+        _input: &I,
+        _observers: &OT,
+        exit_kind: &ExitKind,
+    ) -> Result<bool, Error> {
+        if *exit_kind == ExitKind::Crash {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    #[inline]
+    fn append_metadata(
+        &mut self,
+        state: &mut S,
+        manager: &mut EM,
+        observers: &OT,
+        testcase: &mut Testcase<I>,
+    ) -> Result<(), Error> {
+        self.append_metadata(state, manager, observers, testcase);
+        return Ok(());
+    }
+
+}
+
+// ========================================================== OffsetMetadataFeedback ========================================================== // 
 
 fn create_emulator<C, ET, I, S>(
     modules: ET,
@@ -432,13 +512,13 @@ impl MFuzzer {
             .expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
         info!(self.slog, "reset_cpu @ {reset_cpu_breakpoint:#x}");
 
-        let bootbreakpointbreakpoint = elf
-            .resolve_symbol(
-                &env::var("bootbreakpoint").unwrap_or_else(|_| "bootbreakpoint".to_owned()),
-                0,
-            )
-            .expect("Symbol or env bootbreakpointbreakpoint not found") as GuestPhysAddr;
-        info!(self.slog, "bootbreakpointbreakpoint @ {bootbreakpointbreakpoint:#x}");
+        // let bootbreakpointbreakpoint = elf
+        //     .resolve_symbol(
+        //         &env::var("bootbreakpoint").unwrap_or_else(|_| "bootbreakpoint".to_owned()),
+        //         0,
+        //     )
+        //     .expect("Symbol or env bootbreakpointbreakpoint not found") as GuestPhysAddr;
+        // info!(self.slog, "bootbreakpointbreakpoint @ {bootbreakpointbreakpoint:#x}");
         // --------------------------------------------------------------------------------------------------------
 
         // Create the execution client
@@ -459,6 +539,27 @@ impl MFuzzer {
                 .build().expect("Could not create modules"),
                 CmpLogModule::default(),
             );
+
+            // Create an observation channel to keep track of the execution time
+            let time_observer = TimeObserver::new("time");
+            // Create an observation channel to keep tracl of the cmp operations
+            let cmplog_observer = CmpLogObserver::new("cmplog", true);
+            
+            let mut fit_offset: usize = 0;
+            let offset_observer = ValueObserver::new("offset", OwnedRef::Ref(&fit_offset));
+
+            // Feedback to rate the interestingness of an input
+            // This one is composed by two Feedbacks in OR
+            let mut feedback = feedback_or!(
+                // New maximization map feedback linked to the edges observer and the feedback state
+                MaxMapFeedback::new(&edges_observer),
+                // Time feedback, this one does not need a feedback state
+                TimeFeedback::new(&time_observer),
+                TimeoutFeedback::new()
+            );
+            // A feedback to choose if an input is a solution or not
+            let mut objective = feedback_or_fast!(CrashFeedback::new());
+
 
             let emu = create_emulator(emulator_modules).expect("Could not create emulator");
 
@@ -536,10 +637,10 @@ impl MFuzzer {
                         }
                     };
                     let input_hash = generic_hash_std(input);
-
+                    
                     // let meta_off = vec![random_offset];
                     // state.add_named_metadata("offset", generic_metadata);
-                    let fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
+                    fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
                         Some(_o) => {
                             execution_output_message.push_str(format!(" -> found offset {:>10?}", _o.offset).as_str());
                             _o.offset
@@ -560,6 +661,8 @@ impl MFuzzer {
                             random_offset
                         }                            
                     };
+                    
+
 
                     debug!(self.slog, "input buf: {:?}", String::from_utf8_lossy(buf));
                     unsafe {
@@ -633,11 +736,13 @@ impl MFuzzer {
                                         warn!(self.slog, "do_reset_breakpoint, input {}", input_hash);
                                         execution_output_message.push_str(format!(" -> do_reset_breakpoint: {:#x}", do_reset_breakpoint).as_str());
                                         true
-                                    } else if bootbreakpointbreakpoint == pc.clone().unwrap() {
-                                        warn!(self.slog, "bootbreakpointbreakpoint, input {}", input_hash);
-                                        execution_output_message.push_str(format!(" -> bootbreakpointbreakpoint: {:#x}", bootbreakpointbreakpoint).as_str());
-                                        true
-                                    } else {
+                                    }
+                                    // else if bootbreakpointbreakpoint == pc.clone().unwrap() {
+                                    //     warn!(self.slog, "bootbreakpointbreakpoint, input {}", input_hash);
+                                    //     execution_output_message.push_str(format!(" -> bootbreakpointbreakpoint: {:#x}", bootbreakpointbreakpoint).as_str());
+                                    //     true
+                                    // } 
+                                    else {
                                         false
                                     }
                                 })
@@ -664,12 +769,14 @@ impl MFuzzer {
                                         warn!(self.slog, "Reached until do_reset return: {:#x} and input {}", addr, input_hash);
                                         execution_output_message.push_str(" -> memory do_reset ");
                                         ExitKind::Ok
-                                    }  else if addr == bootbreakpointbreakpoint{
-                                        debug!(self.flog, "Reached until kernel load: {:#x}", addr);
-                                        warn!(self.slog, "Reached until kernel load: {:#x} and input {}", addr, input_hash);
-                                        execution_output_message.push_str(" -> memory bootbreakpointbreakpoint ");
-                                        ExitKind::Ok
-                                    }else {
+                                    }
+                                    // else if addr == bootbreakpointbreakpoint{
+                                    //     debug!(self.flog, "Reached until kernel load: {:#x}", addr);
+                                    //     warn!(self.slog, "Reached until kernel load: {:#x} and input {}", addr, input_hash);
+                                    //     execution_output_message.push_str(" -> memory bootbreakpointbreakpoint ");
+                                    //     ExitKind::Ok
+                                    // }
+                                    else {
                                         execution_output_message.push_str(" -> should not reach here, no bp was hit ");
                                         debug!(self.flog, "No breakpoint was hit");
                                         ExitKind::Ok
@@ -754,22 +861,6 @@ impl MFuzzer {
                 Err(Error::ShuttingDown)?
             }
 
-            // Create an observation channel to keep track of the execution time
-            let time_observer = TimeObserver::new("time");
-
-            // Feedback to rate the interestingness of an input
-            // This one is composed by two Feedbacks in OR
-            let mut feedback = feedback_or!(
-                // New maximization map feedback linked to the edges observer and the feedback state
-                MaxMapFeedback::new(&edges_observer),
-                // Time feedback, this one does not need a feedback state
-                TimeFeedback::new(&time_observer),
-                TimeoutFeedback::new()
-            );
-
-            // A feedback to choose if an input is a solution or not
-            let mut objective = feedback_or_fast!(CrashFeedback::new());
-
             // If not restarting, create a State from scratch
             let mut state = StdState::new(
                     // RNG
@@ -784,9 +875,7 @@ impl MFuzzer {
                     &mut feedback,
                     // Same for objective feedbacks
                     &mut objective,
-                )
-                .unwrap();
-
+                ).unwrap();
 
             // A minimization+queue policy to get testcasess from the corpus
             let scheduler =
@@ -803,8 +892,6 @@ impl MFuzzer {
                 I2SRandReplaceBinonly::new()
             )));
             
-            
-            let cmplog_observer = CmpLogObserver::new("cmplog", true);
             let tracing = ShadowTracingStage::new();
             
             let calibration_feedback = MaxMapFeedback::new(&edges_observer);

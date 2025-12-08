@@ -668,7 +668,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 name = "core_affinity2"
 version = "0.16.0"
 dependencies = [
- "libafl_core",
+ "libafl_core 0.16.0",
  "libc",
  "rustversion",
  "serde",
@@ -748,13 +748,29 @@ dependencies = [
 
 [[package]]
 name = "ctor"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec09e802f5081de6157da9a75701d6c713d8dc3ba52571fd4bd25f412644e8a6"
+dependencies = [
+ "ctor-proc-macro 0.0.6",
+ "dtor 0.0.6",
+]
+
+[[package]]
+name = "ctor"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ffc71fcdcdb40d6f087edddf7f8f1f8f79e6cf922f555a9ee8779752d4819bd"
 dependencies = [
- "ctor-proc-macro",
- "dtor",
+ "ctor-proc-macro 0.0.7",
+ "dtor 0.1.0",
 ]
+
+[[package]]
+name = "ctor-proc-macro"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2931af7e13dc045d8e9d26afccc6fa115d64e115c9c84b1166288b46f6782c2"
 
 [[package]]
 name = "ctor-proc-macro"
@@ -874,12 +890,27 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dtor"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97cbdf2ad6846025e8e25df05171abfb30e3ababa12ee0a0e44b9bbe570633a8"
+dependencies = [
+ "dtor-proc-macro 0.0.5",
+]
+
+[[package]]
+name = "dtor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e58a0764cddb55ab28955347b45be00ade43d4d6f3ba4bf3dc354e4ec9432934"
 dependencies = [
- "dtor-proc-macro",
+ "dtor-proc-macro 0.0.6",
 ]
+
+[[package]]
+name = "dtor-proc-macro"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7454e41ff9012c00d53cf7f475c5e3afa3b91b7c90568495495e8d9bf47a1055"
 
 [[package]]
 name = "dtor-proc-macro"
@@ -1062,7 +1093,7 @@ checksum = "b6aff27af350e7b53e82aac3e5ab6389abd8f280640ac034508dff0608c4c7e5"
 name = "exceptional"
 version = "0.16.0"
 dependencies = [
- "libafl_core",
+ "libafl_core 0.16.0",
  "libc",
  "log",
  "nix 0.30.1",
@@ -1786,7 +1817,7 @@ dependencies = [
  "fs2",
  "hashbrown 0.16.0",
  "libafl_bolts",
- "libafl_core",
+ "libafl_core 0.16.0",
  "libafl_derive",
  "libc",
  "libm",
@@ -1824,7 +1855,7 @@ dependencies = [
  "fast_rands",
  "hashbrown 0.16.0",
  "hostname",
- "libafl_core",
+ "libafl_core 0.16.0",
  "libafl_derive",
  "libc",
  "ll_mp",
@@ -1839,7 +1870,7 @@ dependencies = [
  "postcard",
  "rustversion",
  "serde",
- "serde_anymap",
+ "serde_anymap 0.16.0",
  "serial_test",
  "shmem_providers",
  "static_assertions",
@@ -1852,6 +1883,16 @@ dependencies = [
  "windows 0.62.2",
  "windows-result 0.4.1",
  "xxhash-rust",
+]
+
+[[package]]
+name = "libafl_core"
+version = "0.15.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4823e79015f1fab46a90fe2577864867ffed2bc54994945a72c5f92a0ac910"
+dependencies = [
+ "rustversion",
+ "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -1889,7 +1930,7 @@ dependencies = [
  "just",
  "libafl",
  "libafl_bolts",
- "libafl_core",
+ "libafl_core 0.16.0",
  "libafl_derive",
  "libafl_qemu_sys",
  "libafl_targets",
@@ -1947,7 +1988,7 @@ dependencies = [
  "hashbrown 0.16.0",
  "libafl",
  "libafl_bolts",
- "libafl_core",
+ "libafl_core 0.16.0",
  "libc",
  "log",
  "nix 0.30.1",
@@ -2022,7 +2063,7 @@ version = "0.16.0"
 dependencies = [
  "exceptional",
  "hostname",
- "libafl_core",
+ "libafl_core 0.16.0",
  "log",
  "miniz_oxide",
  "nix 0.30.1",
@@ -2117,6 +2158,7 @@ dependencies = [
  "log",
  "rand 0.9.1",
  "serde",
+ "serde_anymap 0.15.4",
  "slog",
  "slog-async",
  "slog-term",
@@ -2282,7 +2324,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "ownedref"
 version = "0.16.0"
 dependencies = [
- "libafl_core",
+ "libafl_core 0.16.0",
  "rustversion",
  "serde",
 ]
@@ -2804,13 +2846,30 @@ dependencies = [
 
 [[package]]
 name = "serde_anymap"
+version = "0.15.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14a69253a066e310e6195e50589557ee3e78ac0efaf715dd569a463bb0a96491"
+dependencies = [
+ "ahash",
+ "ctor 0.4.3",
+ "erased-serde",
+ "hashbrown 0.16.0",
+ "libafl_core 0.15.4",
+ "postcard",
+ "rustversion",
+ "serde",
+ "static_assertions",
+]
+
+[[package]]
+name = "serde_anymap"
 version = "0.16.0"
 dependencies = [
  "ahash",
- "ctor",
+ "ctor 0.6.1",
  "erased-serde",
  "hashbrown 0.16.0",
- "libafl_core",
+ "libafl_core 0.16.0",
  "postcard",
  "rustversion",
  "serde",
@@ -2939,7 +2998,7 @@ version = "0.16.0"
 dependencies = [
  "fast_rands",
  "hashbrown 0.16.0",
- "libafl_core",
+ "libafl_core 0.16.0",
  "libc",
  "log",
  "nix 0.30.1",
@@ -3319,7 +3378,7 @@ checksum = "141fb9f71ee586d956d7d6e4d5a9ef8e946061188520140f7591b668841d502e"
 name = "tuple_list_ex"
 version = "0.16.0"
 dependencies = [
- "libafl_core",
+ "libafl_core 0.16.0",
  "ownedref",
  "rustversion",
  "serde",

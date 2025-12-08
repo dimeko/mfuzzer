@@ -72,7 +72,7 @@ args = [
   "--target",
   "fit-parser",
   "--initial-corpus-dir",
-  "./simple_booti_corpus",
+  "./initial-corpus/fit",
   "--crashes-dir",
   "./results/crashes",
   "--corpus-dir",
@@ -90,7 +90,7 @@ args = [
   "--target",
   "uart",
   "--initial-corpus-dir",
-  "./corpus",
+  "./initial-corpus/uart",
   "--crashes-dir",
   "./results/crashes",
   "--corpus-dir",
@@ -98,6 +98,3 @@ args = [
   "--fit-image",
   "./simple_booti_corpus/ffa2_header"
 ]
-
-
-

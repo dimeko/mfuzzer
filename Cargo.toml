@@ -28,6 +28,7 @@ libafl_qemu = { path = "../LibAFL/crates/libafl_qemu", features = [
 ], default-features = false }
 fast_rands = { path = "../LibAFL/crates/fast_rands" }
 fdt-parser = { path = "../../dev/fdt-parser/fdt-parser"}
+serde_anymap = { version = "0.15.4", features = ["serdeany_autoreg"] }
 cargo-make = "0.37.24"
 serde = "1.0.219" 
 rand = "0.9.1"

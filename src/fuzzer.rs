@@ -1,9 +1,12 @@
-use libafl_bolts::rands::RomuDuoJrRand;
-use fast_rands::Rand;
+use fast_rands::{Rand, RomuDuoJrRand};
+use libafl::corpus::ondisk::OnDiskMetadataFormat;
+use libafl::{HasMetadata, HasNamedMetadata};
+use libafl_bolts::tuples::Append;
 use slog::Logger;
 use std::path::PathBuf;
 use std::fs::{self, DirEntry, File};
 use slog::{warn};
+use serde::{Serialize, Deserialize};
 
 use libafl::corpus::{HasCurrentCorpusId, Testcase};
 use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, SendExiting};
@@ -34,7 +37,7 @@ use libafl::{
     state::{HasCorpus, StdState},Error
 };
 use libafl::monitors::SimpleMonitor;
-use libafl::inputs::ResizableMutator;
+use libafl::inputs::{ResizableMutator};
 
 use libafl_bolts::os::unix_signals::Signal;
 use libafl_bolts::{generic_hash_std, AsSlice};
@@ -74,6 +77,13 @@ const TEST_CASES_LOG: &'static str = "./results/testcase_to_offsets.txt";
 use libafl_targets::{MAX_EDGES_FOUND};
 
 use crate::fit_parser::FitImage;
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct FitImageInputOffsetMeta {
+    offset: usize,
+}
+libafl_bolts::impl_serdeany!(FitImageInputOffsetMeta);
+
 
 fn create_emulator<C, ET, I, S>(
     modules: ET,
@@ -156,8 +166,7 @@ impl MFuzzer {
         let elf = EasyElf::from_file(
             env::var("KERNEL").expect("KERNEL env not set"),
             &mut elf_buffer,
-        )
-        .unwrap();
+        ).unwrap();
 
         // Set a breakpoint to memory bugs found with KAsan
         let kasan_bug_report_breakpoint = elf
@@ -528,14 +537,34 @@ impl MFuzzer {
                     };
                     let input_hash = generic_hash_std(input);
 
-                    let mut rand_instance: RomuDuoJrRand = *state.rand_mut();
-                    let random_offset = rand_instance.choose(fit_image.get_offs()).unwrap();
-                    execution_output_message.push_str(format!(" -> offset {:>10?}", random_offset).as_str());
+                    // let meta_off = vec![random_offset];
+                    // state.add_named_metadata("offset", generic_metadata);
+                    let fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
+                        Some(_o) => {
+                            execution_output_message.push_str(format!(" -> found offset {:>10?}", _o.offset).as_str());
+                            _o.offset
+                        },
+                        None => {
+                            let mut rand_instance: RomuDuoJrRand = *state.rand_mut();
+                            // let fit_offset_list = fit_image.get_offs();
+                            // let random_offset_idx = input_hash as usize % fit_offset_list.len();//rand_instance.choose(fit_image.get_offs()).unwrap();
+                            let random_offset = rand_instance.choose(fit_image.get_offs()).unwrap();
+                            
+
+                            let _meta = state.add_metadata(FitImageInputOffsetMeta {
+                                offset:random_offset
+                            });
+
+                            execution_output_message.push_str(format!(" -> generated offset {:>10?}", random_offset).as_str());
+
+                            random_offset
+                        }                            
+                    };
 
                     debug!(self.slog, "input buf: {:?}", String::from_utf8_lossy(buf));
                     unsafe {
                         // Write the input to the address that U-BOOT is going to load the kernel image from
-                        match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (12108008 as u64) , buf) {
+                        match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64) , buf) {
                             Err(_e) => {
                                 execution_output_message.push_str(" -> panic ");
                                 process::abort();
@@ -749,7 +778,7 @@ impl MFuzzer {
                     InMemoryOnDiskCorpus::new(self.corpus_dir.clone()).expect("Shiet not corpus_gen"),
                     // Corpus in which we store solutions (crashes in this example),
                     // on disk so the user can get them after stopping the fuzzer
-                    InMemoryOnDiskCorpus::new(objective_dir.clone()).expect("Shiet not crashes"),
+                    InMemoryOnDiskCorpus::with_meta_format(objective_dir.clone(), Some(OnDiskMetadataFormat::Json)).expect("Shiet not crashes"),
                     // States of the feedbacks.
                     // The feedbacks can report the data that should persist in the State.
                     &mut feedback,

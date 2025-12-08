@@ -141,7 +141,8 @@ def prepare_config():
         config_file_path = os.path.join(UBOOT_DIR, CONFIG)
         print_info(f"Modifying {config_file_path}")
         replace_file_line(config_file_path, "CONFIG_BOOTDELAY", "CONFIG_BOOTDELAY=0")
-        replace_file_line(config_file_path, "CONFIG_BOOTCOMMAND", "CONFIG_BOOTCOMMAND=\"bootm 0x90000000\"")
+        if FUZZER_TARGET == "fit":
+            replace_file_line(config_file_path, "CONFIG_BOOTCOMMAND", "CONFIG_BOOTCOMMAND=\"bootm 0x90000000\"")
     except Exception as e:
         print_error(f"Error modifying .config: {e}")
     else:

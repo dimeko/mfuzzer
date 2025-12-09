@@ -1,13 +1,7 @@
 use fast_rands::{Rand, RomuDuoJrRand};
 use libafl::corpus::ondisk::OnDiskMetadataFormat;
-use libafl::feedbacks::{Feedback, FeedbackLogic, StateInitializer};
-use libafl::observers::ValueObserver;
-use libafl::{HasMetadata, HasNamedMetadata};
-use libafl_bolts::ownedref::OwnedRef;
-use libafl_bolts::tuples::Append;
+use libafl::{HasMetadata};
 use slog::Logger;
-use std::borrow::Cow;
-use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::fs::{self, DirEntry, File};
 use slog::{warn};
@@ -45,7 +39,7 @@ use libafl::monitors::SimpleMonitor;
 use libafl::inputs::{ResizableMutator};
 
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::{AsSlice, Named, generic_hash_std};
+use libafl_bolts::{AsSlice, generic_hash_std};
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
@@ -91,77 +85,75 @@ libafl_bolts::impl_serdeany!(FitImageInputOffsetMeta);
 
 // ========================================================== OffsetMetadataFeedback ========================================================== // 
 
-#[derive(Debug)]
-struct OffsetMetadataFeedback<FL> {
-    offset: usize,
-    name: Cow<'static, str>,
-    phantom: PhantomData<FL>,
-}
+// #[derive(Debug)]
+// struct OffsetMetadataFeedback {
+//     name: Cow<'static, str>,
+//     // observer_hnd: Handle<ValueObserver<'a, Box<usize>>>,
 
-impl<FL> Named for OffsetMetadataFeedback<FL> {
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
+// }
 
-impl<FL, S> StateInitializer<S> for OffsetMetadataFeedback<FL>
-{
-    fn init_state(&mut self, state: &mut S) -> Result<(), Error> {
-        Ok(())
-    }
-}
+// impl<'a> Named for OffsetMetadataFeedback {
+//     fn name(&self) -> &Cow<'static, str> {
+//         &self.name
+//     }
+// }
+
+// impl<S> StateInitializer<S> for OffsetMetadataFeedback
+// {
+//     fn init_state(&mut self, _: &mut S) -> Result<(), Error> {
+//         Ok(())
+//     }
+// }
 
 
-impl<FL> OffsetMetadataFeedback<FL>
-where
-    FL: FeedbackLogic,
-{
-    /// Create a new combined feedback
-    pub fn new(off: usize) -> Self {
-        let name = Cow::from(format!(
-            "{} {}",
-            FL::name(),
-            off
-        ));
-        Self {
-            offset: off,
-            name,
-            phantom: PhantomData,
-        }
-    }
-}
+// impl OffsetMetadataFeedback {
+//     pub fn new() -> Self {
+//         Self::with_name(Cow::from("offset_feedback"))
+//     }
 
-impl<FL, EM, I, OT, S> Feedback<EM, I, OT, S> for OffsetMetadataFeedback<FL>
-where
-    FL: FeedbackLogic,
-{
-    fn is_interesting(
-        &mut self,
-        _state: &mut S,
-        _manager: &mut EM,
-        _input: &I,
-        _observers: &OT,
-        exit_kind: &ExitKind,
-    ) -> Result<bool, Error> {
-        if *exit_kind == ExitKind::Crash {
-            return Ok(true);
-        }
-        return Ok(false);
-    }
+//     #[must_use]
+//     pub fn with_name(
+//         name: Cow<'static, str>,
+//     ) -> Self {
+//         Self {
+//             name,
+//         }
+//     }
+// }
 
-    #[inline]
-    fn append_metadata(
-        &mut self,
-        state: &mut S,
-        manager: &mut EM,
-        observers: &OT,
-        testcase: &mut Testcase<I>,
-    ) -> Result<(), Error> {
-        self.append_metadata(state, manager, observers, testcase);
-        return Ok(());
-    }
+// impl<EM, I, OT, S> Feedback<EM, I, OT, S> for OffsetMetadataFeedback {
+//     fn is_interesting(
+//         &mut self,
+//         _state: &mut S,
+//         _manager: &mut EM,
+//         _input: &I,
+//         _observers: &OT,
+//         exit_kind: &ExitKind,
+//     ) -> Result<bool, Error> {
+//         if *exit_kind == ExitKind::Crash {
+//             return Ok(true);
+//         }
+//         return Ok(false);
+//     }
 
-}
+//     #[inline]
+//     fn append_metadata(
+//         &mut self,
+//         _state: &mut S,
+//         _manager: &mut EM,
+//         _observers: &OT,
+//         _testcase: &mut Testcase<I>,
+//     ) -> Result<(), Error> {
+
+        
+//         if !_testcase.metadata_map().get::<FitImageInputOffsetMeta>().is_none() {
+//             // let meta_offset= _testcase.metadata_map().get::<FitImageInputOffsetMeta>().unwrap();
+//             _testcase.metadata_map_mut().insert(FitImageInputOffsetMeta {offset: 89});
+//         }
+//         Ok(())
+//     }
+
+// }
 
 // ========================================================== OffsetMetadataFeedback ========================================================== // 
 
@@ -545,9 +537,6 @@ impl MFuzzer {
             // Create an observation channel to keep tracl of the cmp operations
             let cmplog_observer = CmpLogObserver::new("cmplog", true);
             
-            let mut fit_offset: usize = 0;
-            let offset_observer = ValueObserver::new("offset", OwnedRef::Ref(&fit_offset));
-
             // Feedback to rate the interestingness of an input
             // This one is composed by two Feedbacks in OR
             let mut feedback = feedback_or!(
@@ -638,31 +627,23 @@ impl MFuzzer {
                     };
                     let input_hash = generic_hash_std(input);
                     
-                    // let meta_off = vec![random_offset];
-                    // state.add_named_metadata("offset", generic_metadata);
-                    fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
+                    let fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
                         Some(_o) => {
                             execution_output_message.push_str(format!(" -> found offset {:>10?}", _o.offset).as_str());
                             _o.offset
                         },
                         None => {
                             let mut rand_instance: RomuDuoJrRand = *state.rand_mut();
-                            // let fit_offset_list = fit_image.get_offs();
-                            // let random_offset_idx = input_hash as usize % fit_offset_list.len();//rand_instance.choose(fit_image.get_offs()).unwrap();
                             let random_offset = rand_instance.choose(fit_image.get_offs()).unwrap();
-                            
 
                             let _meta = state.add_metadata(FitImageInputOffsetMeta {
                                 offset:random_offset
                             });
-
                             execution_output_message.push_str(format!(" -> generated offset {:>10?}", random_offset).as_str());
 
                             random_offset
                         }                            
                     };
-                    
-
 
                     debug!(self.slog, "input buf: {:?}", String::from_utf8_lossy(buf));
                     unsafe {

@@ -24,28 +24,32 @@ use std::{io, process};
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus},
     events::{SimpleEventManager},
-    executors::ExitKind,
+    executors::{ExitKind, command::CommandConfigurator},
     feedback_or, feedback_or_fast,
     feedbacks::{CrashFeedback, MaxMapFeedback, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     mutators::{havoc_mutations::havoc_mutations},
-    observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
+    observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver, concolic::{
+            serialization_format::{DEFAULT_ENV_NAME, DEFAULT_SIZE},
+            ConcolicObserver,
+        },},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
-    stages::{CalibrationStage, StdMutationalStage},
+    stages::{CalibrationStage, StdMutationalStage, ConcolicTracingStage},
     state::{HasCorpus, StdState},Error
 };
 use libafl::monitors::SimpleMonitor;
 use libafl::inputs::{ResizableMutator};
 
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::{AsSlice, generic_hash_std};
+use libafl_bolts::{AsSlice, AsSliceMut, generic_hash_std};
 use libafl_bolts::{
+    shmem::{ShMem},
     current_nanos,
     ownedref::OwnedMutSlice,
     rands::StdRand,
     shmem::{ShMemProvider},
-    tuples::{tuple_list},
+    tuples::{tuple_list, Handled}
 };
 
 use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple};
@@ -865,6 +869,28 @@ impl MFuzzer {
             // A fuzzer with feedbacks and a corpus scheduler
             let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
+            let mut concolic_shmem = StdShMemProvider::new()
+                .unwrap()
+                .new_shmem(DEFAULT_SIZE)
+                .unwrap();
+            // # Safety
+            // The only place we access this env from
+            let concolic_observer = ConcolicObserver::new("concolic", concolic_shmem.as_slice_mut());
+            let concolic_ref = concolic_observer.handle();
+
+            let mut stages = tuple_list!(
+            // Create a concolic trace
+                ConcolicTracingStage::new(
+                    TracingStage::new(MyCommandConfigurator.into_executor(
+                        tuple_list!(concolic_observer),
+                        None,
+                        None
+                    ),),
+                    concolic_ref,
+                ),
+                // Use the concolic trace for z3-based solving
+                SimpleConcolicMutationalStage::new(),
+            );
             // Setup an havoc mutator with a mutational stage
             // let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
             // let redqueen_mut = MultiMutationalStage::new(AflppRedQueen::new());

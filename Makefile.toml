@@ -1,6 +1,7 @@
 [env]
 UBOOT_PATH = "../u-boot-original/u-boot"
 KERNEL = "${UBOOT_PATH}/u-boot"
+CC_COMPILER = "clang-18"
 
 [tasks.activate_venv]
 command = "source"
@@ -48,9 +49,9 @@ command = "make"
 args = [
   "-C",
   "${UBOOT_PATH}",
-  "HOSTCC=clang-18",
+  "HOSTCC=${CC_COMPILER}",
   "CROSS_COMPILE=riscv64-unknown-linux-gnu-",
-  "CC=clang-18",
+  "CC=${CC_COMPILER}",
   "GCC_TOOLCHAIN_DIR=/usr/riscv64-linux-gnu/bin/"
 ]
 

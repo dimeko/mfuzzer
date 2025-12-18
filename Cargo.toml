@@ -19,7 +19,7 @@ opt-level = 3
 clap = { version = "4.5.18", features = ["derive"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
-libafl = { path = "../LibAFL/crates/libafl" }
+libafl = { path = "../LibAFL/crates/libafl", features = ["concolic_mutation"]}
 libafl_bolts = { path = "../LibAFL/crates/libafl_bolts" }
 libafl_targets = { path = "../LibAFL/crates/libafl_targets" }
 libafl_qemu = { path = "../LibAFL/crates/libafl_qemu", features = [ 
@@ -36,6 +36,12 @@ rand = "0.9.1"
 slog = "2.7.0"
 slog-term = "2.9.2"
 slog-async = "2.8.0"
+pkg-config = "0.3.32"
+
 
 [build-dependencies]
 libafl_qemu_build = { path = "../LibAFL/crates/libafl_qemu/libafl_qemu_build" }
+cc = { version = "1.1.22", features = ["parallel"] }
+cmake = "0.1.51"
+symcc_libafl = { path = "../LibAFL/crates/libafl_concolic/symcc_libafl" }
+which = "6.0.3"

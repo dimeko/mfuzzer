@@ -3,6 +3,10 @@ name = "mfuzzer"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name="mfuzzer"
+path = "fuzzer/main.rs"
+
 [profile.dev]
 panic = "abort"
 
@@ -26,6 +30,7 @@ libafl_qemu = { path = "../LibAFL/crates/libafl_qemu", features = [
     "riscv64",
     "systemmode"
 ], default-features = false }
+shmem_providers ={ path = "../LibAFL/crates/shmem_providers" }
 fast_rands = { path = "../LibAFL/crates/fast_rands" }
 fdt-parser = { path = "../../dev/fdt-parser/fdt-parser"}
 serde_anymap = { version = "0.15.4", features = ["serdeany_autoreg"] }

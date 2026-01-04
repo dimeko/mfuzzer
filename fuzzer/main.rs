@@ -59,7 +59,7 @@ struct Fuzz {
     target: FuzzingTargets,
 
     /// What file to add
-    #[arg(short, long, required=true)]
+    #[arg(short, long, required=false)]
     fit_image: PathBuf,
 
     /// initial corpus directory
@@ -129,7 +129,7 @@ pub fn main() {
                         cmd.corpus_dir.clone(),
                         cmd.crashes_dir.clone(),
                         cmd.initial_corpus_dir.clone(),
-                        cmd.fit_image.clone()
+                        PathBuf::new()
                     );
                     mfuzzer.fuzz_uart();
                 }

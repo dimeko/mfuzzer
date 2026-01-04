@@ -97,6 +97,10 @@ static void poison_shadow(unsigned long address, size_t size, uint8_t value) {
     memset((void *)shadow_start, value, shadow_length);
 }
 
+static void unpoison_free_shadow(unsigned long address, size_t size) {
+  poison_shadow(address, size, ASAN_SHADOW_HEAP_FREE_MAGIC);
+}
+
 static void unpoison_shadow(unsigned long address, size_t size) {
     poison_shadow(address, size & (~KASAN_SHADOW_MASK),
                     ASAN_SHADOW_UNPOISONED_MAGIC);
@@ -1736,7 +1740,7 @@ check_inuse_chunk(p);
     top = p;
     if ((unsigned long)(sz) >= (unsigned long)trim_threshold)
       malloc_trim(top_pad);
-      poison_shadow((unsigned long)chunk2mem(p), chunkUserSize(p), ASAN_SHADOW_HEAP_FREE_MAGIC);
+      unpoison_free_shadow((unsigned long)chunk2mem(p), chunkUserSize(p));
 
     return;
   }
@@ -1774,7 +1778,7 @@ check_inuse_chunk(p);
   set_foot(p, sz);
   if (!islr)
     frontlink(p, sz, idx, bck, fwd);
-  poison_shadow((unsigned long)chunk2mem(p), chunkUserSize(p), ASAN_SHADOW_HEAP_FREE_MAGIC);
+  unpoison_free_shadow((unsigned long)chunk2mem(p), chunkUserSize(p));
 
 }
 

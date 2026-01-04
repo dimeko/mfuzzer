@@ -1,42 +1,42 @@
 [env]
 UBOOT_PATH = "../u-boot-original/u-boot"
 KERNEL = "${UBOOT_PATH}/u-boot"
-CC_COMPILER = "clang-18"
+CC_COMPILER = "clang-19"
 
 [tasks.activate_venv]
 command = "source"
 args = [
-  "./patch_uboot/venv/bin/activate",
+  "./patcher/venv/bin/activate",
 ]
 
 [tasks.patch_uboot_uart]
 # dependencies = ["activate_venv"] 
-command = "./patch_uboot/venv/bin/python3"
+command = "./patcher/venv/bin/python3"
 args = [
-  "./patch_uboot/patch_uboot.py",
+  "./patcher/patch_uboot.py",
   "--fuzzer-target",
   "uart",
   "--patch-dir",
-  "./patch_uboot/patches",
+  "./patcher/patches",
   "--uboot-dir",
   "../u-boot-original/u-boot",
   "--custom-files",
-  "./patch_uboot/custom-uboot-files"
+  "./patcher/custom-uboot-files"
 ]
 
 [tasks.patch_uboot_fit]
 # dependencies = ["activate_venv"] 
-command = "./patch_uboot/venv/bin/python3"
+command = "./patcher/venv/bin/python3"
 args = [
-  "./patch_uboot/patch_uboot.py",
+  "./patcher/patch_uboot.py",
   "--fuzzer-target",
   "fit",
   "--patch-dir",
-  "./patch_uboot/patches",
+  "./patcher/patches",
   "--uboot-dir",
   "../u-boot-original/u-boot",
-  "--custom-files",
-  "./patch_uboot/custom-uboot-files"
+  "--custom-patcher",
+  "./patcher/custom-uboot-files"
 ]
 
 
@@ -73,13 +73,13 @@ args = [
   "--target",
   "fit-parser",
   "--initial-corpus-dir",
-  "./initial-corpus/fit",
+  "./corpus/fit",
   "--crashes-dir",
   "./results/crashes",
   "--corpus-dir",
   "./results/corpus",
   "--fit-image",
-  "./booti_corpus/ffa2.itb"
+  "./corpus/linux_image/ffa2.itb"
 ]
 
 [tasks.fuzz_uart]
@@ -91,11 +91,11 @@ args = [
   "--target",
   "uart",
   "--initial-corpus-dir",
-  "./initial-corpus/uart",
+  "./corpus/uart",
   "--crashes-dir",
   "./results/crashes",
   "--corpus-dir",
   "./results/corpus",
   "--fit-image",
-  "./simple_booti_corpus/ffa2_header"
+  "./corpus/linux_image/ffa2.itb"
 ]

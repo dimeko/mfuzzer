@@ -19,11 +19,12 @@ FILES_TO_BUILD_WITH_KASAN = [
     "cmd/bootm.c",
     "cmd/cpu.c",
     "common/command.c",
+#    "common/console.c",
     "boot/bootm.c",
     "boot/image.c",
     "boot/bootflow.c",
     "boot/boot_fit.c",
-    "boot/image-fit.c"
+    "boot/image-fit.c",
 ]
 
 def replace_file_line(filepath: str, search_text: str, replace_text: str):
@@ -203,3 +204,13 @@ def run():
 
 if __name__ == "__main__":
     run()
+
+	# if(argv[0][0] == 'F') {
+	# 	if(argv[0][1] == 'U') {
+	# 		if(argv[0][2] == 'Z') {
+	# 			if(argv[0][3] == 'Z') {
+					
+	# 			} 
+	# 		} 
+	# 	} 
+	# } 

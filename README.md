@@ -147,3 +147,18 @@ TODO:
 make qemu-riscv64_defconfig
 make CC=clang-19 HOSTCC=clang-19 CROSS_COMPILE=riscv64-unknown-linux-gnu- GCC_TOOLCHAIN_DIR=/opt/riscv/bin/
 ```
+
+### How to create a dummy image for snapshots
+
+LibAFL/fuzzers/full_system/qemu_baremetal/Justfile: 
+```Makefile
+image: target_dir
+    qemu-img create -f qcow2 {{DUMMY_IMG}} 32M
+```
+
+### UART crash analysis
+
+First crash with havoc mutation log:
+```
+0xb990524713ee443e: "0x90000000", " -> breakpoint address 2147625554 -> kasan_bug_report_breakpoint crash -> result Crash -> execution 105 -> elapsed time 248.036074865s"
+```

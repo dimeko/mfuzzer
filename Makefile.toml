@@ -2,6 +2,7 @@
 UBOOT_PATH = "../u-boot-original/u-boot"
 KERNEL = "${UBOOT_PATH}/u-boot"
 CC_COMPILER = "clang-19"
+__EVALUATE_INPUT_FILE = "${EVALUATE_INPUT_FILE}"
 
 [tasks.activate_venv]
 command = "source"
@@ -19,7 +20,7 @@ args = [
   "--patch-dir",
   "./patcher/patches",
   "--uboot-dir",
-  "../u-boot-original/u-boot",
+  "${UBOOT_PATH}",
   "--custom-files",
   "./patcher/custom-uboot-files"
 ]
@@ -34,8 +35,8 @@ args = [
   "--patch-dir",
   "./patcher/patches",
   "--uboot-dir",
-  "../u-boot-original/u-boot",
-  "--custom-patcher",
+  "${UBOOT_PATH}",
+  "--custom-files",
   "./patcher/custom-uboot-files"
 ]
 
@@ -69,9 +70,7 @@ command = "./target/debug/mfuzzer"
 args = [
   "--log-level",
   "debug",
-  "fuzz",
-  "--target",
-  "fit-parser",
+  "fuzz-fit-parser",
   "--initial-corpus-dir",
   "./corpus/fit",
   "--crashes-dir",
@@ -87,7 +86,7 @@ command = "./target/debug/mfuzzer"
 args = [
   "--log-level",
   "debug",
-  "fuzz",
+  "fuzz-uart",
   "--target",
   "uart",
   "--initial-corpus-dir",
@@ -96,6 +95,14 @@ args = [
   "./results/crashes",
   "--corpus-dir",
   "./results/corpus",
-  "--fit-image",
-  "./corpus/linux_image/ffa2.itb"
+]
+
+[tasks.evaluate_uart_input]
+command = "./target/debug/mfuzzer"
+args = [
+  "--log-level",
+  "debug",
+  "evaluate-uart",
+  "--input-to-evaluate",
+  "${__EVALUATE_INPUT_FILE}"
 ]

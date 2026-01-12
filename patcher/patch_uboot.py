@@ -14,7 +14,7 @@ UBOOT_DIR = None
 CUSTOM_FILES_DIR = None
 FUZZER_TARGET = None
 
-KASAN_BUILD_FLAGS = "CFLAGS_{obj_file} = -fsanitize=kernel-address -fno-builtin -mllvm -asan-mapping-offset=0x70700000 -mllvm -asan-instrumentation-with-call-threshold=0 -fno-stack-protector -mllvm -asan-stack-dynamic-alloca=1 -mllvm -asan-stack=1  -mllvm -asan-globals=1"
+KASAN_BUILD_FLAGS = "CFLAGS_{obj_file} = -fsanitize=kernel-address -fno-builtin -mllvm -asan-mapping-offset=0x70a00000 -mllvm -asan-instrumentation-with-call-threshold=0 -fno-stack-protector -mllvm -asan-stack-dynamic-alloca=1 -mllvm -asan-stack=1  -mllvm -asan-globals=1"
 FILES_TO_BUILD_WITH_KASAN = [
     "cmd/bootm.c",
     "cmd/cpu.c",
@@ -204,13 +204,3 @@ def run():
 
 if __name__ == "__main__":
     run()
-
-	# if(argv[0][0] == 'F') {
-	# 	if(argv[0][1] == 'U') {
-	# 		if(argv[0][2] == 'Z') {
-	# 			if(argv[0][3] == 'Z') {
-					
-	# 			} 
-	# 		} 
-	# 	} 
-	# } 

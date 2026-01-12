@@ -26,8 +26,9 @@ enum LoggingLevels {
 /// Currently supported fuzzing targets. Both targets are described in the paper
 #[derive(Clone, clap::ValueEnum)]
 enum FuzzingTargets {
-    FITParser,
-    UART
+    FuzzFITParser,
+    FuzzUART,
+    EvaluateUart
 }
 
 #[derive(Parser)]
@@ -49,15 +50,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Adds files to myapp
-    Fuzz(Fuzz),
+    FuzzFITParser(FuzzFITParser),
+    FuzzUART(FuzzUART),
+    EvaluateUART(EvaluateUART),
 }
 
-#[derive(Args)]
-struct Fuzz {
-    /// logging level
-    #[arg(short, long)]
-    target: FuzzingTargets,
-
+#[derive(Args)] 
+struct FuzzFITParser {
     /// What file to add
     #[arg(short, long, required=false)]
     fit_image: PathBuf,
@@ -73,6 +72,28 @@ struct Fuzz {
     /// crashes directory
     #[arg(long, required=true)]
     crashes_dir: PathBuf,
+}
+
+#[derive(Args)]
+struct FuzzUART {
+    /// initial corpus directory
+    #[arg(short, long, required=true)]
+    initial_corpus_dir: PathBuf,
+
+    /// corpus directory
+    #[arg(long, required=true)]
+    corpus_dir: PathBuf,
+
+    /// crashes directory
+    #[arg(long, required=true)]
+    crashes_dir: PathBuf,
+}
+
+#[derive(Args)]
+struct EvaluateUART {
+    /// input file path to evaluate
+    #[arg(long, required=true)]
+    input_to_evaluate: PathBuf
 }
 
 /// Create the file logger for the fuzzer
@@ -109,31 +130,34 @@ pub fn main() {
     let flogger = create_file_logger();
     let slogger = create_stdout_logger();    
     match &cli.command {
-        Commands::Fuzz(cmd) => {
-            match cmd.target {
-                FuzzingTargets::FITParser => {
-                    let mfuzzer = fuzzer::MFuzzer::new(
-                        slogger, 
-                        flogger,
-                        cmd.corpus_dir.clone(),
-                        cmd.crashes_dir.clone(),
-                        cmd.initial_corpus_dir.clone(),
-                        cmd.fit_image.clone()
-                    );
-                    mfuzzer.fuzz_fit_image();
-                },
-                FuzzingTargets::UART => {
-                    let mfuzzer = fuzzer::MFuzzer::new(
-                        slogger, 
-                        flogger,
-                        cmd.corpus_dir.clone(),
-                        cmd.crashes_dir.clone(),
-                        cmd.initial_corpus_dir.clone(),
-                        PathBuf::new()
-                    );
-                    mfuzzer.fuzz_uart();
-                }
-            }
+        Commands::FuzzFITParser(_args) => {
+            let mfuzzer = fuzzer::MFuzzer::new_fit_fuzzer(
+                slogger, 
+                flogger,
+                _args.corpus_dir.clone(),
+                _args.crashes_dir.clone(),
+                _args.initial_corpus_dir.clone(),
+                _args.fit_image.clone()
+            );
+            mfuzzer.fuzz_fit_image();
+        },
+        Commands::FuzzUART(_args) => {
+            let mfuzzer = fuzzer::MFuzzer::new_uart_fuzzer(
+                slogger, 
+                flogger,
+                _args.corpus_dir.clone(),
+                _args.crashes_dir.clone(),
+                _args.initial_corpus_dir.clone(),
+            );
+            mfuzzer.fuzz_uart();
+        },
+        Commands::EvaluateUART(_args) => {
+            let mfuzzer = fuzzer::MFuzzer::new_evaluate_uart_input(
+                slogger, 
+                flogger,
+                _args.input_to_evaluate.clone()
+            );
+            mfuzzer.evaluate_uart_input();
         }
-    }
+    };
 }

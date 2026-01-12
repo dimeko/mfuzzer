@@ -84,3 +84,19 @@ fn main() {
 
 //     symcc_libafl::build_symcc(&repo_dir)
 // }
+
+// if(argv[0][0] == '!') {
+// 						if(argv[0][1] == '@') {
+// 							if(argv[0][2] == '3') {
+// 								if(argv[0][3] == '(') {
+// 									char* f = malloc(sizeof(char)*3);
+// 									f[0] = '1';
+// 									f[1] = '1';
+// 									f[2] = '1';
+// 									f[3] = '1';
+// 									f[4] = '1';
+// 									bootbreakpoint();
+// 								}
+// 							}
+// 						}	
+// 					}

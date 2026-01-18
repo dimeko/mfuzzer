@@ -23,9 +23,7 @@ use core::time::Duration;
 use libafl::executors::{ShadowExecutor};
 // use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplace};
-use libafl_targets::sancov_pcguard_dump_cov::{
-    pcguard_enable_coverage_collection, CoverageDumpHook,
-};
+use libafl_targets::sancov_pcguard_dump_cov::CoverageDumpHook;
 
 use libafl::stages::{ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage};
 use libafl::state::{HasCurrentTestcase, HasExecutions, HasRand};
@@ -61,7 +59,7 @@ use libafl_bolts::{
 };
 
 use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple};
-use libafl_qemu::modules::{CmpLogModule};
+use libafl_qemu::modules::CmpLogModule;
 use libafl_qemu::{
     ArchExtras, GuestAddr, GuestReg, QemuExitReason, QemuRWError, QemuShutdownCause, Regs
 };
@@ -788,6 +786,7 @@ impl MFuzzer {
         let mut feedback = ();
         let mut objective = ();
 
+        info!(self.flog, "Creating State");
         let mut state = StdState::new(
             StdRand::new(),
             InMemoryCorpus::new(),
@@ -797,15 +796,18 @@ impl MFuzzer {
         )
         .unwrap();
 
-        let paths = fs::read_dir(&corpus_dir).unwrap();
+        let paths = fs::read_dir(&corpus_dir);
 
-        for path in paths {
+        for path in paths.unwrap() {
             match path {
                 Ok(_f) => {
-                    
                     let dir_entry_path = _f.path();
                     if dir_entry_path.is_file() {
-                        if !dir_entry_path.starts_with(".") && !dir_entry_path.ends_with("metadata"){
+                        
+                        let path_string = dir_entry_path.file_name().unwrap().to_str().unwrap();
+                        let fc: char = path_string.chars().nth(0).unwrap();
+
+                        if fc != '.' && !path_string.ends_with("metadata") {
                             let mut file = File::open(&dir_entry_path).expect("No file found");
                             let mut buffer = vec![];
                             file.read_to_end(&mut buffer).expect("Buffer overflow");
@@ -813,169 +815,171 @@ impl MFuzzer {
                             let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(input);
                             let filename = dir_entry_path.to_str().unwrap();
                             *testcase.filename_mut() = Some(filename.to_string());
+                            info!(self.flog, "Added file: {:?}", dir_entry_path);
                             state.corpus_mut().add(testcase).unwrap();
                         }
                     }
-
-                    state.add_metadata(ReplayRestarterMetadata::new());
-                    let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
-                    
-                    // Load the image in the emulator memory
-                    let ftbfs = File::open(self.fit_image.clone()).unwrap();
-                    let mut fit_image_buff: Vec<u8> = Vec::new();
-                    let mut buf_reads = BufReader::new(ftbfs);
-                    buf_reads.read_to_end(&mut fit_image_buff).unwrap();
-
-                    let emulator_modules = ();
-                    let emu = create_emulator(emulator_modules).expect("Could not create emulator");
-
-                    let qemu = emu.qemu();
-
-                    qemu.set_breakpoint(do_bootm_breakpoint);
-                    unsafe {
-                        // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-                        match qemu.run() {
-                            Ok(QemuExitReason::Breakpoint(addr)) => {
-                                info!(self.flog, "Breakpoint hit: {:?}", addr);
-                            }
-                            Err(e) => {
-                                warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                                panic!("Unexpected QEMU exit.");
-                            },
-                            _ => {
-                                panic!("Unknown error in QEMU run");
-                            }
-                        }
-                    }
-                    // Remove now the breakpoint to avoid hitting in the next executions
-                    qemu.remove_breakpoint(do_bootm_breakpoint);
-
-                    info!(self.flog, "Loading FIT image to emulator");
-                    qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
-                    info!(self.flog, "Loading FIT image node offsets");
-                    let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
-
-                    // Set the rest of the breakpoints that will catch potential crashes
-                    let pc: GuestReg = qemu.read_reg(Regs::Pc).unwrap();
-                    info!(self.flog, "Break at {pc:#x}");
-                    let ret_addr: GuestAddr = qemu.read_return_address().unwrap();
-                    info!(self.flog, "Return address = {ret_addr:#x}");
-
-                    // qemu.set_breakpoint(ret_addr);
-                    qemu.set_breakpoint(kasan_bug_report_breakpoint);
-                    qemu.set_breakpoint(reset_cpu_breakpoint);
-                    qemu.set_breakpoint(do_reset_breakpoint);
-                    qemu.set_breakpoint(image_verified_breakpoint);
-                    qemu.set_breakpoint(bootm_disable_interrupts_breakpoint);
-
-                    // let snap = qemu.create_fast_snapshot(true);
-
-                    // // Save the snapshot
-                    // qemu.save_snapshot("uboot_snapshot", true);
-                    
-                    let mut harness =
-                        |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-                        let qemu = emulator.qemu();
-                        let new_byte_in = input.clone();
-
-                        let target = new_byte_in.target_bytes();
-                        let buf = target.as_slice();
-
-
-                        
-                        let fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
-                            Some(_o) => {
-                                _o.offset
-                            },
-                            None => {
-                                let mut rand_instance: RomuDuoJrRand = *state.rand_mut();
-                                let random_offset = rand_instance.choose(fit_image.get_offs()).unwrap();
-
-                                let _meta = state.add_metadata(FitImageInputOffsetMeta {
-                                    offset:random_offset
-                                });
-
-                                random_offset
-                            }                            
-                        };
-
-                        debug!(self.flog, "input buf: {:?}", String::from_utf8_lossy(buf));
-                        // let ftbfs = File::open(self.fit_image.clone()).unwrap();
-                        // let mut fit_image_buff: Vec<u8> = Vec::new();
-                        // let mut buf_reads = BufReader::new(ftbfs);
-                        // buf_reads.read_to_end(&mut fit_image_buff).unwrap();
-                        unsafe {
-                            // Overwrite Image bytes by the input bytes 
-                            // fit_image_buff.splice(fit_offset..(fit_offset + buf.len()), buf.to_vec());
-
-                            // Shift Image bytes to fit input without overwriting any 
-                            // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                            // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                            // match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , fit_offset.as_slice()) {
-                            
-                            // Write the input to the address that U-BOOT is going to load the kernel image from
-                            match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64), buf) {
-                                Err(_e) => {
-                                    process::abort();
-                                },
-                                _ => {}
-                            };
-                            match qemu.run() {
-                                Ok(QemuExitReason::Breakpoint(_b)) => {
-                                    warn!(self.flog, "Breakpoint hit: {:?}", _b); 
-                                },
-                                Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                                    Signal::SigInterrupt,
-                                ))) => process::abort(),
-                                Ok(QemuExitReason::Crash) => {
-                                    warn!(self.flog, "Crash crashed!");
-                                },
-                                Ok(QemuExitReason::SyncExit) => {
-                                    warn!(self.flog, "SyncExit crashed!");
-                                },
-                                Ok(QemuExitReason::Timeout) => {
-                                    warn!(self.flog, "Timeout crashed!");
-                                },
-                                Err(_e) => {
-                                    panic!("QEMU unexpected error: {:?}", _e);
-                                },
-                                _ => {
-                                    debug!(self.flog, "something not caught");
-                                } 
-                            }
-                        
-                            // debug!(self.flog, "restoring snapshot...");
-                            // qemu.restore_fast_snapshot(snap);
-                            return ExitKind::Ok;
-                        }
-                    };
-                    let mut mgr = NopEventManager::new();
-                    let mut executor = QemuExecutor::new(
-                        emu,
-                        &mut harness,
-                        (),
-                        &mut fuzzer,
-                        &mut state,
-                        &mut mgr,
-                        timeout,
-                    )
-                    .expect("Failed to create QemuExecutor");
-                    executor.break_on_timeout();
-                    let mut executor = ShadowExecutor::new(executor,());
-                    let _f = fs::create_dir("./dump_coverage_dir").unwrap();
-                    let _dump_coverage_dir = Some(PathBuf::from("./dump_coverage_dir"));
-
-                    let mut stage = ReplayStage::with_hook(CoverageDumpHook::new(_dump_coverage_dir));
-                    stage
-                        .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
-                        .unwrap();
                 },
                 Err(_e) =>{
-                    error!(self.flog, "Could not parse directory: {:?}", corpus_dir);
-                    return
+                    error!(self.flog, "Could not open directory: {:?}", _e);
                 }
             }
         }
+        state.add_metadata(ReplayRestarterMetadata::new());
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
+        
+        // Load the image in the emulator memory
+        info!(self.flog, "Loading FIT image");
+        let ftbfs = File::open(self.fit_image.clone()).unwrap();
+        let mut fit_image_buff: Vec<u8> = Vec::new();
+        let mut buf_reads = BufReader::new(ftbfs);
+        buf_reads.read_to_end(&mut fit_image_buff).unwrap();
+
+        let emulator_modules = ();
+        let emu = create_emulator(emulator_modules).expect("Could not create emulator");
+
+        let qemu = emu.qemu();
+
+        qemu.set_breakpoint(do_bootm_breakpoint);
+        unsafe {
+            // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
+            match qemu.run() {
+                Ok(QemuExitReason::Breakpoint(addr)) => {
+                    info!(self.flog, "Breakpoint hit: {:?}", addr);
+                }
+                Err(e) => {
+                    warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
+                    panic!("Unexpected QEMU exit.");
+                },
+                _ => {
+                    panic!("Unknown error in QEMU run");
+                }
+            }
+        }
+        // Remove now the breakpoint to avoid hitting in the next executions
+        qemu.remove_breakpoint(do_bootm_breakpoint);
+
+        info!(self.flog, "Loading FIT image to emulator");
+        qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
+        let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
+
+        // Set the rest of the breakpoints that will catch potential crashes
+        let pc: GuestReg = qemu.read_reg(Regs::Pc).unwrap();
+        info!(self.flog, "Break at {pc:#x}");
+        let ret_addr: GuestAddr = qemu.read_return_address().unwrap();
+        info!(self.flog, "Return address = {ret_addr:#x}");
+
+        // qemu.set_breakpoint(ret_addr);
+        qemu.set_breakpoint(kasan_bug_report_breakpoint);
+        qemu.set_breakpoint(reset_cpu_breakpoint);
+        qemu.set_breakpoint(do_reset_breakpoint);
+        qemu.set_breakpoint(image_verified_breakpoint);
+        qemu.set_breakpoint(bootm_disable_interrupts_breakpoint);
+
+        // let snap = qemu.create_fast_snapshot(true);
+
+        // // Save the snapshot
+        // qemu.save_snapshot("uboot_snapshot", true);
+        
+        let mut harness =
+            |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+            let qemu = emulator.qemu();
+            let new_byte_in = input.clone();
+
+            let target = new_byte_in.target_bytes();
+            let buf = target.as_slice();
+
+            let fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
+                Some(_o) => {
+                    _o.offset
+                },
+                None => {
+                    let mut rand_instance: RomuDuoJrRand = *state.rand_mut();
+                    let random_offset = rand_instance.choose(fit_image.get_offs()).unwrap();
+
+                    let _meta = state.add_metadata(FitImageInputOffsetMeta {
+                        offset:random_offset
+                    });
+
+                    random_offset
+                }                            
+            };
+
+            debug!(self.flog, "input buf: {:?}", String::from_utf8_lossy(buf));
+            // let ftbfs = File::open(self.fit_image.clone()).unwrap();
+            // let mut fit_image_buff: Vec<u8> = Vec::new();
+            // let mut buf_reads = BufReader::new(ftbfs);
+            // buf_reads.read_to_end(&mut fit_image_buff).unwrap();
+            unsafe {
+                // Overwrite Image bytes by the input bytes 
+                // fit_image_buff.splice(fit_offset..(fit_offset + buf.len()), buf.to_vec());
+
+                // Shift Image bytes to fit input without overwriting any 
+                // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
+                // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
+                // match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , fit_offset.as_slice()) {
+                
+                // Write the input to the address that U-BOOT is going to load the kernel image from
+                match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64), buf) {
+                    Err(_e) => {
+                        process::abort();
+                    },
+                    _ => {}
+                };
+                match qemu.run() {
+                    Ok(QemuExitReason::Breakpoint(_b)) => {
+                        warn!(self.flog, "Breakpoint hit: {:#x?}", _b); 
+                    },
+                    Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
+                        Signal::SigInterrupt,
+                    ))) => process::abort(),
+                    Ok(QemuExitReason::Crash) => {
+                        warn!(self.flog, "Crash crashed!");
+                    },
+                    Ok(QemuExitReason::SyncExit) => {
+                        warn!(self.flog, "SyncExit crashed!");
+                    },
+                    Ok(QemuExitReason::Timeout) => {
+                        warn!(self.flog, "Timeout crashed!");
+                    },
+                    Err(_e) => {
+                        panic!("QEMU unexpected error: {:?}", _e);
+                    },
+                    _ => {
+                        debug!(self.flog, "something not caught");
+                    } 
+                }
+            
+                // debug!(self.flog, "restoring snapshot...");
+                // qemu.restore_fast_snapshot(snap);
+                debug!(self.flog, "Returning OK");
+                ExitKind::Ok
+            }
+        };
+        let mut mgr = NopEventManager::new();
+        let mut executor = QemuExecutor::new(
+            emu,
+            &mut harness,
+            (),
+            &mut fuzzer,
+            &mut state,
+            &mut mgr,
+            timeout,
+        )
+        .expect("Failed to create QemuExecutor");
+        executor.break_on_timeout();
+        let mut executor = ShadowExecutor::new(executor,());
+
+        if fs::exists("./dump_coverage_dir").unwrap() {
+            fs::remove_dir_all("./dump_coverage_dir").unwrap();
+        }
+        fs::create_dir("./dump_coverage_dir").unwrap();
+        let _dump_coverage_dir = Some(PathBuf::from("./dump_coverage_dir"));
+
+        let mut stage = ReplayStage::with_hook(CoverageDumpHook::new(_dump_coverage_dir));
+        stage
+            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
+            .unwrap();
     }
 
     // -------------------------------------------------------------------------------------------
@@ -1055,8 +1059,19 @@ impl MFuzzer {
                 ))
                 .track_indices()
             };
+
+
+            // DrCov module initialization
+            // let mut cov_path = self.output.clone();
+            // cov_path.push("coverage");
+
+            // let coverage_name = cov_path.file_stem().unwrap().to_str().unwrap();
+            // let coverage_extension = cov_path.extension().unwrap_or_default().to_str().unwrap();
+            // cov_path.set_file_name(format!("{coverage_name}.{coverage_extension}"));
+
             // Setup the emulator modules
             let emulator_modules = tuple_list!(
+                // DrCovModule::builder().path(cov_path).build(),
                 StdEdgeCoverageModule::builder()
                 .map_observer(edges_observer.as_mut())
                 .build().expect("Could not create modules"),

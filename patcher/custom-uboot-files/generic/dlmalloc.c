@@ -2747,7 +2747,7 @@ static inline unsigned long get_poisoned_shadow_address(unsigned long addr, size
 }
 
 [[clang::optnone]] // prevent optimization from clang!
-static void noinline kasan_manual_crash_breakpoint(void) {
+static void noinline kasan_bug_report_breakpoint(void) {
     return;
 }
 
@@ -2762,7 +2762,7 @@ static inline int kasan_check_memory(unsigned long addr, size_t size, uint8_t wr
     if (buggy_shadow_address == 0) return 1;
 
     kasan_bug_report(addr, size, buggy_shadow_address, write, pc);
-    kasan_manual_crash_breakpoint();
+    kasan_bug_report_breakpoint();
     return 0;
 }
 

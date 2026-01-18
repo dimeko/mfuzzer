@@ -15,6 +15,7 @@ impl FitImage {
         }
         };
         let mut off_vec = Vec::<usize>::new();
+        off_vec.push(0);
 
         for node in fdt.all_nodes() {
             off_vec.push(node.meta.pos);

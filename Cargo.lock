@@ -1984,6 +1984,7 @@ dependencies = [
 name = "libafl_targets"
 version = "0.16.0"
 dependencies = [
+ "backtrace",
  "bindgen",
  "cc",
  "fast_rands",

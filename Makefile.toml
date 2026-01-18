@@ -70,15 +70,13 @@ command = "./target/debug/mfuzzer"
 args = [
   "--log-level",
   "debug",
-  "fuzz-fit-parser",
-  "--initial-corpus-dir",
+  "fuzz-fit",
+  "--input",
   "./corpus/fit",
-  "--crashes-dir",
-  "./results/crashes",
-  "--corpus-dir",
-  "./results/corpus",
+  "--output",
+  "./results",
   "--fit-image",
-  "./corpus/linux_image/ffa2.itb"
+  "./corpus/linux_image/fit.itb"
 ]
 
 [tasks.fuzz_uart]
@@ -87,14 +85,10 @@ args = [
   "--log-level",
   "debug",
   "fuzz-uart",
-  "--target",
-  "uart",
-  "--initial-corpus-dir",
-  "./corpus/uart",
-  "--crashes-dir",
-  "./results/crashes",
-  "--corpus-dir",
-  "./results/corpus",
+  "--input",
+  "./corpus/fit",
+  "--output",
+  "./results",
 ]
 
 [tasks.evaluate_uart_input]
@@ -106,3 +100,16 @@ args = [
   "--input-to-evaluate",
   "${__EVALUATE_INPUT_FILE}"
 ]
+
+[tasks.dmp_coverage_map]
+command = "./target/debug/mfuzzer"
+args = [
+  "--log-level",
+  "debug",
+  "dump-coverage-fit",
+  "--corpus-folder",
+  "results/corpus/",
+  "--fit-image",
+  "./corpus/linux_image/fit.itb"
+]
+

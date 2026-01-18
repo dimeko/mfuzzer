@@ -23,14 +23,6 @@ enum LoggingLevels {
     Error
 }
 
-/// Currently supported fuzzing targets. Both targets are described in the paper
-#[derive(Clone, clap::ValueEnum)]
-enum FuzzingTargets {
-    FuzzFITParser,
-    FuzzUART,
-    EvaluateUart
-}
-
 #[derive(Parser)]
 // the below line just takes the author, the version and the description (about) from the Cargo.toml
 #[command(author, version, about, long_about = None)]
@@ -49,51 +41,79 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Adds files to myapp
-    FuzzFITParser(FuzzFITParser),
+    /// Run FIT image fuzzer
+    FuzzFIT(FuzzFIT),
+
+    /// Run UART fuzzer
     FuzzUART(FuzzUART),
+
+    /// Evaluate one input on UART
     EvaluateUART(EvaluateUART),
+
+    /// Evaluate one input on FIt parser
+    EvaluateFIT(EvaluateFIT),
+
+    /// Evaluate one input on FIt parser
+    DumpCoverageFIT(DumpCoverageFIT),
 }
 
 #[derive(Args)] 
-struct FuzzFITParser {
-    /// What file to add
+struct FuzzFIT {
+    /// The FIT image to load to the emulator
     #[arg(short, long, required=false)]
     fit_image: PathBuf,
 
-    /// initial corpus directory
+    /// The initial corpus directory
     #[arg(short, long, required=true)]
-    initial_corpus_dir: PathBuf,
+    input: PathBuf,
 
-    /// corpus directory
-    #[arg(long, required=true)]
-    corpus_dir: PathBuf,
-
-    /// crashes directory
-    #[arg(long, required=true)]
-    crashes_dir: PathBuf,
+    /// The output directory
+    #[arg(short, long, required=true)]
+    output: PathBuf,
 }
 
 #[derive(Args)]
 struct FuzzUART {
-    /// initial corpus directory
+    /// The initial corpus directory
     #[arg(short, long, required=true)]
-    initial_corpus_dir: PathBuf,
+    input: PathBuf,
 
-    /// corpus directory
-    #[arg(long, required=true)]
-    corpus_dir: PathBuf,
-
-    /// crashes directory
-    #[arg(long, required=true)]
-    crashes_dir: PathBuf,
+    /// The output directory
+    #[arg(short, long, required=true)]
+    output: PathBuf,
 }
 
 #[derive(Args)]
 struct EvaluateUART {
-    /// input file path to evaluate
-    #[arg(long, required=true)]
-    input_to_evaluate: PathBuf
+    /// Input file path to evaluate
+    #[arg(short, long, required=true)]
+    input: PathBuf
+}
+
+#[derive(Args)]
+struct EvaluateFIT {
+    /// The FIT image to load to the emulator
+    #[arg(short, long, required=false)]
+    fit_image: PathBuf,
+
+    /// Input file path to evaluate
+    #[arg(short, long, required=true)]
+    input: PathBuf,
+
+    /// FIT image offset to set input to
+    #[arg(short, long, required=true)]
+    offset: usize
+}
+
+#[derive(Args)]
+struct DumpCoverageFIT {
+    /// The FIT image to load to the emulator
+    #[arg(short, long, required=false)]
+    fit_image: PathBuf,
+
+    /// The folder containing the corpus files
+    #[arg(short, long, required=true)]
+    corpus_folder: PathBuf,
 }
 
 /// Create the file logger for the fuzzer
@@ -130,13 +150,12 @@ pub fn main() {
     let flogger = create_file_logger();
     let slogger = create_stdout_logger();    
     match &cli.command {
-        Commands::FuzzFITParser(_args) => {
+        Commands::FuzzFIT(_args) => {
             let mfuzzer = fuzzer::MFuzzer::new_fit_fuzzer(
                 slogger, 
                 flogger,
-                _args.corpus_dir.clone(),
-                _args.crashes_dir.clone(),
-                _args.initial_corpus_dir.clone(),
+                _args.output.clone(),
+                _args.input.clone(),
                 _args.fit_image.clone()
             );
             mfuzzer.fuzz_fit_image();
@@ -145,9 +164,8 @@ pub fn main() {
             let mfuzzer = fuzzer::MFuzzer::new_uart_fuzzer(
                 slogger, 
                 flogger,
-                _args.corpus_dir.clone(),
-                _args.crashes_dir.clone(),
-                _args.initial_corpus_dir.clone(),
+                _args.output.clone(),
+                _args.input.clone(),
             );
             mfuzzer.fuzz_uart();
         },
@@ -155,9 +173,26 @@ pub fn main() {
             let mfuzzer = fuzzer::MFuzzer::new_evaluate_uart_input(
                 slogger, 
                 flogger,
-                _args.input_to_evaluate.clone()
+                _args.input.clone()
             );
             mfuzzer.evaluate_uart_input();
+        },
+        Commands::EvaluateFIT(_args) => {
+            let mfuzzer = fuzzer::MFuzzer::new_evaluate_fit_input(
+                slogger, 
+                flogger,
+                _args.input.clone(),
+                _args.fit_image.clone()
+            );
+            mfuzzer.evaluate_fit_input(_args.offset);
+        },
+        Commands::DumpCoverageFIT(_args) => {
+            let mfuzzer = fuzzer::MFuzzer::new_coverage_dump(
+                slogger, 
+                flogger,
+                _args.fit_image.clone()
+            );
+            mfuzzer.coverage_dump_fit(_args.corpus_folder.clone());
         }
     };
 }

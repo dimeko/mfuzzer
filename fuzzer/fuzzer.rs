@@ -23,7 +23,7 @@ use core::time::Duration;
 use libafl::executors::{ShadowExecutor};
 // use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplace};
-use libafl_targets::sancov_pcguard_dump_cov::CoverageDumpHook;
+use libafl_targets::sancov_pcguard_dump_cov::{CoverageDumpHook, pcguard_enable_coverage_collection};
 
 use libafl::stages::{ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage};
 use libafl::state::{HasCurrentTestcase, HasExecutions, HasRand};
@@ -783,6 +783,8 @@ impl MFuzzer {
         let bootm_disable_interrupts_breakpoint = elf.resolve_symbol("bootm_disable_interrupts",0).expect("Symbol or env bootm_disable_interrupts_breakpoint not found") as GuestPhysAddr;
         info!(self.flog, "do_bootm @ {bootm_disable_interrupts_breakpoint:#x}");
 
+        pcguard_enable_coverage_collection();
+
         let mut feedback = ();
         let mut objective = ();
 
@@ -876,10 +878,10 @@ impl MFuzzer {
         qemu.set_breakpoint(image_verified_breakpoint);
         qemu.set_breakpoint(bootm_disable_interrupts_breakpoint);
 
-        // let snap = qemu.create_fast_snapshot(true);
+        let snap = qemu.create_fast_snapshot(true);
 
-        // // Save the snapshot
-        // qemu.save_snapshot("uboot_snapshot", true);
+        // Save the snapshot
+        qemu.save_snapshot("uboot_snapshot", true);
         
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
@@ -905,13 +907,13 @@ impl MFuzzer {
                 }                            
             };
 
-            debug!(self.flog, "input buf: {:?}", String::from_utf8_lossy(buf));
+            debug!(self.flog, "Input buf: {:?}", String::from_utf8_lossy(buf));
             // let ftbfs = File::open(self.fit_image.clone()).unwrap();
             // let mut fit_image_buff: Vec<u8> = Vec::new();
             // let mut buf_reads = BufReader::new(ftbfs);
             // buf_reads.read_to_end(&mut fit_image_buff).unwrap();
             unsafe {
-                // Overwrite Image bytes by the input bytes 
+                // Overwrite Image bytes by the input bytes     
                 // fit_image_buff.splice(fit_offset..(fit_offset + buf.len()), buf.to_vec());
 
                 // Shift Image bytes to fit input without overwriting any 
@@ -950,8 +952,8 @@ impl MFuzzer {
                     } 
                 }
             
-                // debug!(self.flog, "restoring snapshot...");
-                // qemu.restore_fast_snapshot(snap);
+                debug!(self.flog, "Restoring snapshot...");
+                qemu.restore_fast_snapshot(snap);
                 debug!(self.flog, "Returning OK");
                 ExitKind::Ok
             }
@@ -1038,6 +1040,7 @@ impl MFuzzer {
         let bootm_disable_interrupts_breakpoint = elf.resolve_symbol("bootm_disable_interrupts",0).expect("Symbol or env bootm_disable_interrupts_breakpoint not found") as GuestPhysAddr;
         info!(self.flog, "do_bootm @ {bootm_disable_interrupts_breakpoint:#x}");
 
+        pcguard_enable_coverage_collection();
         // let bootbreakpointbreakpoint = elf
         //     .resolve_symbol(
         //         &env::var("bootbreakpoint").unwrap_or_else(|_| "bootbreakpoint".to_owned()),

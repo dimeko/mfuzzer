@@ -14,7 +14,8 @@ panic = "abort"
 default = [
     "libafl_qemu/riscv64",
     "libafl_qemu/systemmode",
-    "libafl/concolic_mutation"]
+    "libafl_targets/sancov_pcguard_dump_cov",
+]
 
 [profile.release]
 panic = "abort"
@@ -28,7 +29,11 @@ env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
 libafl = { path = "../LibAFL/crates/libafl", features = ["concolic_mutation"]}
 libafl_bolts = { path = "../LibAFL/crates/libafl_bolts" }
-libafl_targets = { path = "../LibAFL/crates/libafl_targets" , features = ["sancov_pcguard_hitcounts", "sancov_pcguard_dump_cov"]}
+libafl_targets = { path = "../LibAFL/crates/libafl_targets" , features = [
+    "sancov_pcguard_hitcounts",
+    "sancov_cmplog",
+    "libfuzzer",
+]}
 libafl_qemu = { path = "../LibAFL/crates/libafl_qemu", features = [ 
     "riscv64",
     "systemmode"

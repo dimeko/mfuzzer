@@ -837,7 +837,11 @@ impl MFuzzer {
         let mut buf_reads = BufReader::new(ftbfs);
         buf_reads.read_to_end(&mut fit_image_buff).unwrap();
 
-        let emulator_modules = ();
+        let mut edges_observer = create_edges_observer();
+        // Modules to be laoded in the emulator
+        let emulator_modules = tuple_list!(
+            StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
+        );
         let emu = create_emulator(emulator_modules).expect("Could not create emulator");
 
         let qemu = emu.qemu();
@@ -958,11 +962,12 @@ impl MFuzzer {
                 ExitKind::Ok
             }
         };
+        
         let mut mgr = NopEventManager::new();
         let mut executor = QemuExecutor::new(
             emu,
             &mut harness,
-            (),
+            tuple_list!(edges_observer),
             &mut fuzzer,
             &mut state,
             &mut mgr,
@@ -970,7 +975,7 @@ impl MFuzzer {
         )
         .expect("Failed to create QemuExecutor");
         executor.break_on_timeout();
-        let mut executor = ShadowExecutor::new(executor,());
+        // let mut executor = ShadowExecutor::new(executor,());
 
         if fs::exists("./dump_coverage_dir").unwrap() {
             fs::remove_dir_all("./dump_coverage_dir").unwrap();
@@ -993,7 +998,7 @@ impl MFuzzer {
         let mut crashes_dir = self.output.clone();
         crashes_dir.push("crashes");
         let objective_dir = PathBuf::from(crashes_dir);
-        let cores = Cores::from_cmdline("1").unwrap();
+        let cores = Cores::from_cmdline("1-2").unwrap();
         // ---------------------------------------------------------------
 
         self.remove_old_output();
@@ -1040,7 +1045,6 @@ impl MFuzzer {
         let bootm_disable_interrupts_breakpoint = elf.resolve_symbol("bootm_disable_interrupts",0).expect("Symbol or env bootm_disable_interrupts_breakpoint not found") as GuestPhysAddr;
         info!(self.flog, "do_bootm @ {bootm_disable_interrupts_breakpoint:#x}");
 
-        pcguard_enable_coverage_collection();
         // let bootbreakpointbreakpoint = elf
         //     .resolve_symbol(
         //         &env::var("bootbreakpoint").unwrap_or_else(|_| "bootbreakpoint".to_owned()),

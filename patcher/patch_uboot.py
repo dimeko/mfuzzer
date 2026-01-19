@@ -41,16 +41,16 @@ def replace_file_line(filepath: str, search_text: str, replace_text: str):
         file.close()
 
 def print_warning(msg: str):
-    print(f"[!]     {msg}")
+    print(f"[!]  {msg}")
 
 def print_info(msg: str):
     print(f"[i]  {msg}")
 
 def print_success(msg: str):
-    print(f"[+]     {msg}")
+    print(f"[+]  {msg}")
 
 def print_error(msg: str):
-    print(f"[-]     {msg}")
+    print(f"[-]  {msg}")
 
 def config_uboot():
     os.system(f"make -C {UBOOT_DIR} clean")
@@ -75,6 +75,7 @@ def patch_uboot_files():
 
     for patches_dir in target_patches:
         dir = f"{PATCHES_DIR}/{FUZZER_TARGET}/{patches_dir}"
+        print_info(f"Running patch: {dir}")
         out_code = os.system(f"chmod +x ./{dir}/run && ./{dir}/run")
         if out_code != 0:
             print_error(f"Error using patch {dir}")

@@ -114,6 +114,10 @@ struct DumpCoverageFIT {
     /// The folder containing the corpus files
     #[arg(short, long, required=true)]
     corpus_folder: PathBuf,
+
+    /// The fuzzing campaign log file
+    #[arg(short, long, required=true)]
+    log_file: PathBuf,
 }
 
 /// Create the file logger for the fuzzer
@@ -192,7 +196,7 @@ pub fn main() {
                 flogger,
                 _args.fit_image.clone()
             );
-            mfuzzer.coverage_dump_fit(_args.corpus_folder.clone());
+            mfuzzer.coverage_dump_fit(_args.corpus_folder.clone(), _args.log_file.clone());
         }
     };
 }

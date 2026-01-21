@@ -45,13 +45,14 @@ serde_anymap = { version = "0.15.4", features = ["serdeany_autoreg"] }
 cargo-make = "0.37.24"
 serde = "1.0.219" 
 serde_json = "1.0.149"
+serde-hex = "0.1.0"
 rand = "0.9.1"
 # binwalk = { path = "../../dev/binwalk" }
 slog = "2.7.0"
 slog-term = "2.9.2"
 slog-async = "2.8.0"
 pkg-config = "0.3.32"
-
+backtrace = { version = "0.3.74", default-features = false } # Used to get the stacktrace in StacktraceObserver
 
 [build-dependencies]
 libafl_qemu_build = { path = "../LibAFL/crates/libafl_qemu/libafl_qemu_build" }

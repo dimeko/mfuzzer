@@ -15,3 +15,4 @@ mfuzzer.log
 .vscode
 dummy.qcow2
 dump_coverage_dir
+coverage.png

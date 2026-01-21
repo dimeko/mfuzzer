@@ -110,6 +110,8 @@ args = [
   "--corpus-folder",
   "results/corpus/",
   "--fit-image",
-  "./corpus/linux_image/fit.itb"
+  "./corpus/linux_image/fit.itb",
+  "--log-file",
+  "results/fuzz_campaign_log.log"
 ]
 

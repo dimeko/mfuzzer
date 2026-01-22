@@ -3,6 +3,7 @@ UBOOT_PATH = "../u-boot-original/u-boot"
 KERNEL = "${UBOOT_PATH}/u-boot"
 CC_COMPILER = "clang-19"
 __EVALUATE_INPUT_FILE = "${EVALUATE_INPUT_FILE}"
+__EVALUATE_FIT_OFFSET = "${EVALUATE_FIT_OFFSET}"
 
 [tasks.activate_venv]
 command = "source"
@@ -86,7 +87,7 @@ args = [
   "debug",
   "fuzz-uart",
   "--input",
-  "./corpus/fit",
+  "./corpus/uart",
   "--output",
   "./results",
 ]
@@ -97,11 +98,25 @@ args = [
   "--log-level",
   "debug",
   "evaluate-uart",
-  "--input-to-evaluate",
+  "--input",
   "${__EVALUATE_INPUT_FILE}"
 ]
 
-[tasks.dmp_coverage_map]
+[tasks.evaluate_fit_input]
+command = "./target/debug/mfuzzer"
+args = [
+  "--log-level",
+  "debug",
+  "evaluate-fit",
+  "--input",
+  "${__EVALUATE_INPUT_FILE}",
+  "--offset",
+  "${__EVALUATE_FIT_OFFSET}",
+  "--fit-image",
+  "./corpus/linux_image/fit.itb"
+]
+
+[tasks.dmp_coverage_map_fit]
 command = "./target/debug/mfuzzer"
 args = [
   "--log-level",
@@ -111,6 +126,18 @@ args = [
   "results/corpus/",
   "--fit-image",
   "./corpus/linux_image/fit.itb",
+  "--log-file",
+  "results/fuzz_campaign_log.log"
+]
+
+[tasks.dmp_coverage_map_uart]
+command = "./target/debug/mfuzzer"
+args = [
+  "--log-level",
+  "debug",
+  "dump-coverage-uart",
+  "--corpus-folder",
+  "results/corpus/",
   "--log-file",
   "results/fuzz_campaign_log.log"
 ]

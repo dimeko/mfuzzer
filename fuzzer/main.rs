@@ -53,8 +53,11 @@ enum Commands {
     /// Evaluate one input on FIt parser
     EvaluateFIT(EvaluateFIT),
 
-    /// Evaluate one input on FIt parser
+    /// Dump coverage map of FIT tests
     DumpCoverageFIT(DumpCoverageFIT),
+
+    /// Dump coverage map of UART tests
+    DumpCoverageUART(DumpCoverageUART),
 }
 
 #[derive(Args)] 
@@ -111,6 +114,17 @@ struct DumpCoverageFIT {
     #[arg(short, long, required=false)]
     fit_image: PathBuf,
 
+    /// The folder containing the corpus files
+    #[arg(short, long, required=true)]
+    corpus_folder: PathBuf,
+
+    /// The fuzzing campaign log file
+    #[arg(short, long, required=true)]
+    log_file: PathBuf,
+}
+
+#[derive(Args)]
+struct DumpCoverageUART {
     /// The folder containing the corpus files
     #[arg(short, long, required=true)]
     corpus_folder: PathBuf,
@@ -188,15 +202,22 @@ pub fn main() {
                 _args.input.clone(),
                 _args.fit_image.clone()
             );
-            mfuzzer.evaluate_fit_input(_args.offset);
+            mfuzzer.evaluate_fit_input(_args.offset.clone());
         },
         Commands::DumpCoverageFIT(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_coverage_dump(
+            let mfuzzer = fuzzer::MFuzzer::new_coverage_dump_fit(
                 slogger, 
                 flogger,
                 _args.fit_image.clone()
             );
             mfuzzer.coverage_dump_fit(_args.corpus_folder.clone(), _args.log_file.clone());
+        },
+        Commands::DumpCoverageUART(_args) => {
+            let mfuzzer = fuzzer::MFuzzer::new_coverage_dump_uart(
+                slogger, 
+                flogger,
+            );
+            mfuzzer.coverage_dump_uart(_args.corpus_folder.clone(), _args.log_file.clone());
         }
     };
 }

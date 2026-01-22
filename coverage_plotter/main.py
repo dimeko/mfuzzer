@@ -5,18 +5,15 @@ import re
 import matplotlib.pyplot as plt
 
 
-def parse_info_file(path):
-    time_re = re.compile(r"EXEC_TIME:([\d\.]+)s")
-    hits_re = re.compile(r"HITS: (\d+)")
+def parse_info_file(file_line):
+    time_re = re.compile(r"ELAPSED_TIME:([\d\.]+)s")
+    hits_re = re.compile(r"HITS:(\d+)")
 
-    with open(path, "r") as f:
-        content = f.read()
-
-    time_match = time_re.search(content)
-    hits_match = hits_re.search(content)
+    time_match = time_re.search(file_line)
+    hits_match = hits_re.search(file_line)
 
     if not time_match or not hits_match:
-        raise ValueError("Malformed .info file")
+        return None, None
 
     exec_time = float(time_match.group(1))
     hit_count = int(hits_match.group(1))
@@ -32,7 +29,7 @@ def main():
         description="Plot execution time vs edge coverage from .info files"
     )
     parser.add_argument(
-        "coverage_dir",
+        "coverage_file",
         help="Directory containing coverage .info files",
     )
     parser.add_argument(
@@ -41,26 +38,29 @@ def main():
     )
 
     args = parser.parse_args()
-    coverage_dir = args.coverage_dir
+    coverage_file = args.coverage_file
 
-    if not os.path.isdir(coverage_dir):
-        raise RuntimeError(f"Not a directory: {coverage_dir}")
+    if not os.path.isfile(coverage_file):
+        raise RuntimeError(f"Not a directory: {coverage_file}")
 
-    info_files = glob.glob(os.path.join(coverage_dir, "*.info"))
+    cov_file = open(coverage_file)
 
-    if not info_files:
-        raise RuntimeError("No .info files found in directory")
+    if not cov_file:
+        raise RuntimeError("No coverage files found in directory")
 
     times = []
     hits = []
 
-    for path in info_files:
+    while True:
         try:
-            t, h = parse_info_file(path)
+            t, h = parse_info_file(cov_file.readline())
+            if t is None and h is None:
+                break
             times.append(t)
             hits.append(h)
         except Exception as e:
-            print(f"[!] Skipping {path}: {e}")
+            print(f"[!] Error parsing coverage file: {e}")
+            break
 
     if not times:
         raise RuntimeError("No valid coverage data found")
@@ -69,11 +69,11 @@ def main():
     times, hits = zip(*sorted(zip(times, hits)))
 
     plt.figure()
-    plt.plot(times, hits, marker="o")
+    plt.plot(times, hits)
     plt.xlabel("Execution Time (seconds)")
     plt.ylabel("Edge Coverage (HITS)")
     plt.title("Coverage Over Time")
-    plt.xscale("log")  # 🔑 fuzzing-standard log time axis
+    plt.xscale("log")
     plt.grid(True, which="both", linestyle="--", linewidth=0.5)
     plt.tight_layout()
 

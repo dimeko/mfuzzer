@@ -4,8 +4,14 @@ KERNEL = "${UBOOT_PATH}/u-boot"
 CC_COMPILER = "clang-19"
 __EVALUATE_INPUT_FILE = "${EVALUATE_INPUT_FILE}"
 __EVALUATE_FIT_OFFSET = "${EVALUATE_FIT_OFFSET}"
+__BUILD_FLAVOUR = "${BUILD_FLAVOUR}"
+__RESULTS_CORPUS = "${RESULTS_CORPUS}"
+__RESULTS_LOG_FILE = "${RESULTS_LOG_FILE}"
 
-[tasks.activate_venv]
+__TIMEOUT = "${TIMEOUT}"
+
+
+[tasks.activate_patcher_venv]
 command = "source"
 args = [
   "./patcher/venv/bin/activate",
@@ -61,14 +67,17 @@ args = [
 command = "cargo"
 args = [
   "build",
+  "${@}"
 ]
 
 [tasks.build]
 dependencies = ["build_uboot", "build_fuzzer"]
 
 [tasks.fuzz_fit]
-command = "./target/debug/mfuzzer"
+command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
 args = [
+  "--timeout",
+  "${__TIMEOUT}",
   "--log-level",
   "debug",
   "fuzz-fit",
@@ -81,10 +90,12 @@ args = [
 ]
 
 [tasks.fuzz_uart]
-command = "./target/debug/mfuzzer"
+command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--log-level",
   "debug",
+  "--timeout",
+  "${__TIMEOUT}",
   "fuzz-uart",
   "--input",
   "./corpus/uart",
@@ -93,8 +104,10 @@ args = [
 ]
 
 [tasks.evaluate_uart_input]
-command = "./target/debug/mfuzzer"
+command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
 args = [
+  "--timeout",
+  "${__TIMEOUT}",
   "--log-level",
   "debug",
   "evaluate-uart",
@@ -103,8 +116,10 @@ args = [
 ]
 
 [tasks.evaluate_fit_input]
-command = "./target/debug/mfuzzer"
+command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
 args = [
+  "--timeout",
+  "${__TIMEOUT}",
   "--log-level",
   "debug",
   "evaluate-fit",
@@ -117,28 +132,32 @@ args = [
 ]
 
 [tasks.dmp_coverage_map_fit]
-command = "./target/debug/mfuzzer"
+command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
 args = [
+  "--timeout",
+  "${__TIMEOUT}",
   "--log-level",
   "debug",
   "dump-coverage-fit",
   "--corpus-folder",
-  "results/corpus/",
+  "${__RESULTS_CORPUS}",
   "--fit-image",
   "./corpus/linux_image/fit.itb",
   "--log-file",
-  "results/fuzz_campaign_log.log"
+  "${__RESULTS_LOG_FILE}",
 ]
 
 [tasks.dmp_coverage_map_uart]
-command = "./target/debug/mfuzzer"
+command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
 args = [
+  "--timeout",
+  "${__TIMEOUT}",
   "--log-level",
   "debug",
   "dump-coverage-uart",
   "--corpus-folder",
-  "results/corpus/",
+  "${__RESULTS_CORPUS}",
   "--log-file",
-  "results/fuzz_campaign_log.log"
+  "${__RESULTS_LOG_FILE}",
 ]
 

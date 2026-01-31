@@ -20,7 +20,7 @@ int noinline libafl_exit_ok(void) {
 int libafl_get_next_buffer_char(void)
 {
 	char _r = LIBAFL_FUZZ_INPUT_INTERNAL[LIBAFL_FUZZ_INPUT_INTERNAL_COUNTER++];
-	if(LIBAFL_PREVIOUS_CHAR == '\n') {
+	if(_r == '\n') {
 		libafl_exit_ok();
 		return -1;
 	}

@@ -34,9 +34,9 @@ struct Cli {
     #[arg(short, long)]
     log_level: LoggingLevels,
 
-    /// log more than usual
-    #[arg(short, long)]
-    verbose: bool
+    /// Fuzzer's timeout
+    #[arg(short, long, default_value_t = 500)]
+    timeout: u64
 }
 
 #[derive(Subcommand)]
@@ -165,57 +165,65 @@ fn create_stdout_logger() -> Logger {
 
 pub fn main() {
     let cli = Cli::parse();
+
     let flogger = create_file_logger();
     let slogger = create_stdout_logger();    
     match &cli.command {
         Commands::FuzzFIT(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_fit_fuzzer(
+            let mut mfuzzer = fuzzer::MFuzzer::new_fit_fuzzer(
                 slogger, 
                 flogger,
                 _args.output.clone(),
                 _args.input.clone(),
-                _args.fit_image.clone()
+                _args.fit_image.clone(),
+                cli.timeout.clone()
+                
             );
             mfuzzer.fuzz_fit_image();
         },
         Commands::FuzzUART(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_uart_fuzzer(
+            let mut mfuzzer = fuzzer::MFuzzer::new_uart_fuzzer(
                 slogger, 
                 flogger,
                 _args.output.clone(),
                 _args.input.clone(),
+                cli.timeout.clone()
             );
             mfuzzer.fuzz_uart();
         },
         Commands::EvaluateUART(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_evaluate_uart_input(
+            let mut mfuzzer = fuzzer::MFuzzer::new_evaluate_uart_input(
                 slogger, 
                 flogger,
-                _args.input.clone()
+                _args.input.clone(),
+                cli.timeout.clone()
             );
             mfuzzer.evaluate_uart_input();
         },
         Commands::EvaluateFIT(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_evaluate_fit_input(
+            let mut mfuzzer = fuzzer::MFuzzer::new_evaluate_fit_input(
                 slogger, 
                 flogger,
                 _args.input.clone(),
-                _args.fit_image.clone()
+                _args.fit_image.clone(),
+                cli.timeout.clone()
             );
             mfuzzer.evaluate_fit_input(_args.offset.clone());
         },
         Commands::DumpCoverageFIT(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_coverage_dump_fit(
+            let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_fit(
                 slogger, 
                 flogger,
-                _args.fit_image.clone()
+                _args.fit_image.clone(),
+                cli.timeout.clone()
             );
             mfuzzer.coverage_dump_fit(_args.corpus_folder.clone(), _args.log_file.clone());
         },
         Commands::DumpCoverageUART(_args) => {
-            let mfuzzer = fuzzer::MFuzzer::new_coverage_dump_uart(
+            let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_uart(
                 slogger, 
                 flogger,
+                cli.timeout.clone()
             );
             mfuzzer.coverage_dump_uart(_args.corpus_folder.clone(), _args.log_file.clone());
         }

@@ -1,35 +1,37 @@
 use fast_rands::{Rand, RomuDuoJrRand};
-use libafl::corpus::ondisk::OnDiskMetadataFormat;
-use libafl::feedbacks::DiffExitKindFeedback;
-use libafl::observers::ExplicitTracking;
+use libafl::executors::forkserver::SHM_CMPLOG_ENV_VAR;
+use libafl::observers::{ExplicitTracking};
+use libafl::stages::mutational::MultiMutationalStage;
+use libafl_bolts::staterestore::StateRestorer;
 use serde_json;
 use serde_hex::{SerHex,StrictPfx};
 use libafl::{Evaluator, HasMetadata};
 use shmem_providers::UnixShMemProvider;
 use shmem_providers::{ShMem};
 use slog::Logger;
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::fs::{self, DirEntry, File};
+use std::fs::{self, File};
 use slog::{warn};
 use serde::{Serialize, Deserialize};
 use std::time::Instant;
 
-use libafl::corpus::{CorpusId, HasCurrentCorpusId, InMemoryCorpus, Testcase};
-use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, NopEventManager, SendExiting, SimpleEventManager};
+use libafl::corpus::{CorpusId, InMemoryCorpus, OnDiskCorpus, Testcase};
+use libafl::events::{EventConfig, Launcher, LlmpEventManager, LlmpRestartingEventManager, NopEventManager, RestartingEventManager, SimpleEventManager};
 use libafl::monitors::{MultiMonitor, SimpleMonitor};
 use libafl_bolts::core_affinity::Cores;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::env;
 use core::time::Duration;
-use libafl::executors::{ShadowExecutor};
-use libafl::mutators::{HavocScheduledMutator, I2SRandReplace};
+use libafl::executors::{HasObservers, ShadowExecutor};
+use libafl::mutators::{AflppRedQueen, HavocScheduledMutator, I2SRandReplace, I2SRandReplaceBinonly, tokens_mutations};
 
-use libafl::stages::{ReplayHook, ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage};
-use libafl::state::{HasCurrentTestcase, HasExecutions, HasRand};
+use libafl::stages::{ColorizationStage, ConcolicTracingStage, MutationalStage, ReplayHook, ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage, TracingStage};
+use libafl::state::{HasExecutions, HasRand};
 
 use libafl_targets::{
-    CmpLogObserver, std_edges_map_observer,
+    AflppCmpLogMap, AflppCmpLogObserver, AflppCmplogTracingStage, CmpLogObserver, std_edges_map_observer
 };
 use std::{io, process};
 use libafl::{
@@ -45,8 +47,9 @@ use libafl::{
     stages::{CalibrationStage, StdMutationalStage},
     state::{HasCorpus, StdState},Error
 };
-use libafl::inputs::{ResizableMutator};
+use libafl::inputs::{ResizableMutator, ValueInput};
 
+use libafl_bolts::tuples::Handled;
 use libafl_bolts::os::unix_signals::Signal;
 use libafl_bolts::{AsSlice, generic_hash_std};
 use libafl_bolts::{
@@ -54,14 +57,14 @@ use libafl_bolts::{
     ownedref::OwnedMutSlice,
     rands::StdRand,
     shmem::{ShMemProvider, unix_shmem},
-    tuples::{tuple_list},
+    tuples::{tuple_list, Merge, Handle},
     AsSliceMut
 };
 
 use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple, StdAddressFilter};
 use libafl_qemu::modules::{CallTracerModule, CmpLogModule};
 use libafl_qemu::{
-    QemuExitReason, QemuRWError, QemuShutdownCause, Regs
+    Qemu, QemuExitReason, QemuShutdownCause
 };
 
 use libafl_qemu::{
@@ -75,13 +78,16 @@ use libafl_qemu::{
 };
 use libafl_targets::{EDGES_MAP_DEFAULT_SIZE, edges_map_mut_ptr};
 
-const MAX_INPUT_SIZE: usize = 1024 * 1024 * 1024 * 10;
+// const MAX_INPUT_SIZE: usize = 1024 * 1024 * 1024 * 10;
 
 /// On U-BOOT FIT parser methodology, the inputs are all on the BOOTM_FIT_IMAGE_ADDR.
 /// That address then is used by U-BOOT to load the booting image (test input) on every execution
 const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
+pub const AFL_DEFAULT_MAP_SIZE: usize = 65536;
+const SHMEM_ENV_VAR: &str = "__AFL_SHM_ID";
 const TEST_CASES_LOG: &'static str = "./fuzz_campaign_log.log";
 const COVERAGE_DUMP: &'static str = "./coverage_dump.cov";
+const BROKER_PORT: u16 = 1336;
 
 use libafl_targets::{MAX_EDGES_FOUND};
 
@@ -144,7 +150,7 @@ impl LogMessage {
             breakpoint: 0,
             breakpoint_name: None,
             pc: 0,
-            result: ExitKind::Ok,
+            result: ExitKind::Crash,
             elapsed_time: None,
             input_hash: 0
         }
@@ -226,6 +232,7 @@ where
     I: HasTargetBytes + Unpin,
     S: HasExecutions + Unpin,
 {
+
     let uboot_path = env::var("KERNEL").expect("KERNEL env not set");
     let qemu_config = QemuConfig::builder()
         .machine("virt")
@@ -258,6 +265,9 @@ fn create_edges_observer() -> ExplicitTracking<HitcountsMapObserver<VariableMapO
     return edges_observer;
 }
 
+// type MFuzzerQemuExecutor = 
+
+
 /// MFuzzer is the main fuzzer that bootstraps, configres and runs the fzz test
 pub struct MFuzzer {
     slog: Logger,
@@ -266,13 +276,16 @@ pub struct MFuzzer {
     output: PathBuf,
     fit_image: PathBuf,
     input_to_evaluate: PathBuf,
+    timeout: u64,
+    ok_breakpoints: HashMap<u64, String>,
+    crash_breakpoints: HashMap<u64, String>
 }
 
 // type MState = StdState<InMemoryOnDiskCorpus<BytesInput>, BytesInput, StdRand, InMemoryOnDiskCorpus<BytesInput>>;
 
 impl MFuzzer {
     // -------------------------------------------------------------------------------------------
-    pub fn new_fit_fuzzer(sl: Logger, fl: Logger, output: PathBuf, input: PathBuf, fit_image: PathBuf) -> MFuzzer {
+    pub fn new_fit_fuzzer(sl: Logger, fl: Logger, output: PathBuf, input: PathBuf, fit_image: PathBuf, timeout: u64) -> MFuzzer {
         Self {
             slog: sl,
             flog: fl,
@@ -280,10 +293,13 @@ impl MFuzzer {
             output,
             fit_image,
             input_to_evaluate: PathBuf::new(),
+            timeout,
+            ok_breakpoints: HashMap::new(),
+            crash_breakpoints: HashMap::new()
         }
     }
 
-    pub fn new_uart_fuzzer(sl: Logger, fl: Logger, output: PathBuf, input: PathBuf) -> MFuzzer {
+    pub fn new_uart_fuzzer(sl: Logger, fl: Logger, output: PathBuf, input: PathBuf, timeout: u64) -> MFuzzer {
         Self {
             slog: sl,
             flog: fl,
@@ -291,10 +307,13 @@ impl MFuzzer {
             output,
             fit_image: PathBuf::new(),
             input_to_evaluate: PathBuf::new(),
+            timeout,
+            ok_breakpoints: HashMap::new(),
+            crash_breakpoints: HashMap::new()
         }
     }
 
-    pub fn new_evaluate_uart_input(sl: Logger, fl: Logger, input_to_evaluate: PathBuf) -> MFuzzer {
+    pub fn new_evaluate_uart_input(sl: Logger, fl: Logger, input_to_evaluate: PathBuf, timeout: u64) -> MFuzzer {
         Self {
             slog: sl,
             flog: fl,
@@ -302,10 +321,13 @@ impl MFuzzer {
             output: PathBuf::new(),
             fit_image: PathBuf::new(),
             input_to_evaluate,
+            timeout,
+            ok_breakpoints: HashMap::new(),
+            crash_breakpoints: HashMap::new()
         }
     }
 
-    pub fn new_evaluate_fit_input(sl: Logger, fl: Logger, input_to_evaluate: PathBuf, fit_image: PathBuf) -> MFuzzer {
+    pub fn new_evaluate_fit_input(sl: Logger, fl: Logger, input_to_evaluate: PathBuf, fit_image: PathBuf, timeout: u64) -> MFuzzer {
         Self {
             slog: sl,
             flog: fl,
@@ -313,74 +335,58 @@ impl MFuzzer {
             output: PathBuf::new(),
             fit_image,
             input_to_evaluate,
+            timeout,
+            ok_breakpoints: HashMap::new(),
+            crash_breakpoints: HashMap::new()
         }
     }
 
-    pub fn new_coverage_dump_fit(sl: Logger, fl: Logger, fit_image: PathBuf) -> MFuzzer {
+    pub fn new_coverage_dump_fit(sl: Logger, fl: Logger, fit_image: PathBuf, timeout: u64) -> MFuzzer {
         Self {
             slog: sl,
             flog: fl,
             input: PathBuf::new(),
             output: PathBuf::new(),
             fit_image,
-            input_to_evaluate: PathBuf::new()
+            input_to_evaluate: PathBuf::new(),
+            timeout,
+            ok_breakpoints: HashMap::new(),
+            crash_breakpoints: HashMap::new()
         }
     }
 
-    pub fn new_coverage_dump_uart(sl: Logger, fl: Logger) -> MFuzzer {
+    pub fn new_coverage_dump_uart(sl: Logger, fl: Logger, timeout: u64) -> MFuzzer {
         Self {
             slog: sl,
             flog: fl,
             input: PathBuf::new(),
             output: PathBuf::new(),
             fit_image: PathBuf::new(),
-            input_to_evaluate: PathBuf::new()
+            input_to_evaluate: PathBuf::new(),
+            timeout,
+            ok_breakpoints: HashMap::new(),
+            crash_breakpoints: HashMap::new()
         }
     }
+    // ------------------------------------------------------------------------------- Util functions -------------------------------------------------------------------------------
 
-    fn remove_old_output(&self) {
+    fn _remove_old_output(&self) {
         // Configure the filesystem (files and folders)
         info!(self.flog, "Removing previous objectives directory"); 
-        let _ = fs::remove_dir_all(self.output.clone()).or_else(|_| {
-            warn!(self.flog, "Corpus directory did not exist");
-            Err("no worries")
-        });
-        let _ = fs::remove_dir_all(self.output.clone()).or_else(|_| {
-            warn!(self.flog, "Crashes directory did not exist");
+        let _ = fs::remove_dir_all(self.output.clone()).or_else(|err: io::Error| {
+            warn!(self.flog, "Error removing output dir: {:?}", err);
             Err("no worries")
         });
     }
 
-    pub fn evaluate_uart_input(&self) {
-        info!(self.flog, "Fuzzing U-BOOT UART parser"); 
-        // ----------------------------------------------------
-        let timeout = Duration::from_millis(2000);
-        let input_to_evaluate = PathBuf::from(self.input_to_evaluate.clone());
-
+    fn _qemu_break_on_symbol(&self, qemu: Qemu, stop_symbol: &str) {
         let mut elf_buffer = Vec::new();
         let elf = EasyElf::from_file(
             env::var("KERNEL").expect("KERNEL env not set"),
             &mut elf_buffer,
         ).unwrap();
-        // Set a breakpoint to memory bugs found with KAsan
-        let libafl_fuzz_input_address = elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found") as GuestPhysAddr;
-        info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
-        let cli_loop_breakpoint = elf.resolve_symbol("cli_loop",0,).expect("Symbol or env cli_loop not found") as GuestPhysAddr;
+        let cli_loop_breakpoint = elf.resolve_symbol(stop_symbol,0,).expect(format!("Symbol or env {:?} not found", stop_symbol).as_str()) as GuestPhysAddr;
         info!(self.flog, "cli_loop @ {cli_loop_breakpoint:#x}");
-        let kasan_bug_report_breakpoint = elf.resolve_symbol("kasan_bug_report_breakpoint",0).expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-        info!(self.flog, "kasan_bug_report_breakpoint @ {kasan_bug_report_breakpoint:#x}");
-        let libafl_exit_ok_breakpoint = elf.resolve_symbol("libafl_exit_ok",0).expect("Symbol or env libafl_exit_ok not found") as GuestPhysAddr;
-        info!(self.flog, "libafl_exit_ok_breakpoint @ {libafl_exit_ok_breakpoint:#x}");
-
-        let mut emu_edges_observer = create_edges_observer();
-        // Modules to be laoded in the emulator
-        let emulator_modules = tuple_list!(
-            StdEdgeCoverageModule::builder().map_observer(emu_edges_observer.as_mut()).build().expect("Could not create modules"),
-            CmpLogModule::default(),
-        );
-        let emu = create_emulator(emulator_modules).expect("Could not create emulator");
-        let qemu = emu.qemu();
-
         qemu.set_breakpoint(cli_loop_breakpoint);
         unsafe {
             // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
@@ -398,8 +404,142 @@ impl MFuzzer {
             }
         }
         qemu.remove_breakpoint(cli_loop_breakpoint);
-        qemu.set_breakpoint(kasan_bug_report_breakpoint);
-        qemu.set_breakpoint(libafl_exit_ok_breakpoint);
+    }
+
+    fn _set_exit_ok_breakpoint(&self, qemu: Qemu, symbols_list: Vec<&str>) -> HashMap<u64, String> {
+        let mut elf_buffer = Vec::new();
+        let elf = EasyElf::from_file(
+            env::var("KERNEL").expect("KERNEL env not set"),
+            &mut elf_buffer,
+        ).unwrap();
+        let mut breakpoints: HashMap<u64, String> = HashMap::new();
+        for symbol in symbols_list {
+            let breakpoint_address = elf.resolve_symbol(symbol,0).expect(format!("Symbol or env {:?} not found", symbol).as_str()) as GuestPhysAddr;
+            info!(self.flog, "exit_ok_breakpoint @ {breakpoint_address:#x}");
+            qemu.set_breakpoint(breakpoint_address);
+            breakpoints.insert(breakpoint_address, symbol.to_string());
+        }
+        breakpoints
+    }
+
+    fn _set_exit_crash_breakpoint(&self, qemu: Qemu, symbols_list: Vec<&str>) -> HashMap<u64, String> {
+        let mut elf_buffer = Vec::new();
+        let elf = EasyElf::from_file(
+            env::var("KERNEL").expect("KERNEL env not set"),
+            &mut elf_buffer,
+        ).unwrap();
+        let mut breakpoints: HashMap<u64, String> = HashMap::new();
+        for symbol in symbols_list {
+            let breakpoint_address = elf.resolve_symbol(symbol,0).expect(format!("Symbol or env {:?} not found", symbol).as_str()) as GuestPhysAddr;
+            info!(self.flog, "crash_breakpoint @ {breakpoint_address:#x}");
+            qemu.set_breakpoint(breakpoint_address);
+            breakpoints.insert(breakpoint_address, symbol.to_string());
+        }
+        breakpoints
+    }
+
+    fn _qemu_run(qemu: Qemu, crash_breakpoints: HashMap<u64, String>, ok_breakpoints: HashMap<u64, String>) -> (ExitKind, String, u64, String) {
+        let mut _ret_exit = ExitKind::Ok;
+        let mut _breakpoint = 0;
+        let mut _breakpoint_name = String::new();
+        let mut _exit_reson = String::new();
+        unsafe {
+            match qemu.run() {
+                Ok(QemuExitReason::Breakpoint(_b)) => { 
+                    if crash_breakpoints.contains_key(&_b) {
+                        _ret_exit = ExitKind::Crash;
+                        _breakpoint_name = crash_breakpoints.get(&_b).unwrap().to_string();
+                    } else if ok_breakpoints.contains_key(&_b)  {
+                        _ret_exit = ExitKind::Ok;
+                        _breakpoint_name = ok_breakpoints.get(&_b).unwrap().to_string();
+                    } else {
+                        _ret_exit = ExitKind::Ok;
+                    }
+                    _breakpoint = _b;
+                    _exit_reson = String::from("QemuExitReason::Breakpoint");
+                },
+                Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
+                    Signal::SigInterrupt,
+                ))) => process::abort(),
+                Ok(QemuExitReason::Crash) => {
+                    _ret_exit = ExitKind::Crash;
+                    _exit_reson = String::from("QemuExitReason::Crash");
+                },
+                Ok(QemuExitReason::SyncExit) => {
+                    _ret_exit = ExitKind::Ok;
+                    _exit_reson = String::from("QemuExitReason::SyncExit");
+                },
+                Ok(QemuExitReason::Timeout) => {
+                    _ret_exit = ExitKind::Timeout;
+                    _exit_reson = String::from("QemuExitReason::Timeout");
+                },
+                Err(_e) => {
+                    _ret_exit = ExitKind::Ok;
+                    _exit_reson = String::from("QemuExitReason::Crash");
+                },
+                _ => {
+                    _ret_exit = ExitKind::Ok;
+                    _exit_reson = String::from("UNKNOWN");
+                } 
+            }       
+            return (_ret_exit, _exit_reson, _breakpoint, _breakpoint_name)
+        }
+    }
+
+    fn _save_run_to_log_file(&self, mut msg: LogMessage, start_time: Instant, input: ValueInput<Vec<u8>>) {
+        let test_campaign_log: PathBuf = [self.output.clone(), PathBuf::from(TEST_CASES_LOG)].iter().collect();
+        match fs::OpenOptions::new().create(true).append(true).open(test_campaign_log) {
+            Ok(mut f) => {
+                let elapsed_time = start_time.elapsed();
+                let input_hash = generic_hash_std(&input);
+                msg.elapsed_time = Some(elapsed_time);
+                msg.input_hash = input_hash;
+
+                match serde_json::to_string(&msg) {
+                    Ok(mut _lstring) => {
+                        _lstring.push('\n');
+
+                        match f.write(_lstring.as_bytes()) {
+                            Ok(_) => {},
+                            Err(_) => {}
+                        }    
+                    },
+                    Err(_e) => {}
+                }
+            },
+            Err(_) => {}
+        };
+    }
+
+    // ------------------------------------------------------------------------------- End of util functions -------------------------------------------------------------------------------
+
+    pub fn evaluate_uart_input(&mut self) {
+        info!(self.flog, "Evaluate U-BOOT UART input"); 
+        // ----------------------------------------------------
+        let timeout = Duration::from_millis(self.timeout);
+        let input_to_evaluate = PathBuf::from(self.input_to_evaluate.clone());
+
+        let mut elf_buffer = Vec::new();
+        let elf = EasyElf::from_file(
+            env::var("KERNEL").expect("KERNEL env not set"),
+            &mut elf_buffer,
+        ).unwrap();
+        // Set a breakpoint to memory bugs found with KAsan
+        let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
+        info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
+        
+        let mut emu_edges_observer  = create_edges_observer();
+
+        let emulator_modules = tuple_list!(
+            StdEdgeCoverageModule::builder().map_observer(emu_edges_observer.as_mut()).build().expect("Could not create modules"),
+            CmpLogModule::default(),
+        );
+        let emu = create_emulator(emulator_modules).expect("Could not create emulator");
+        let qemu = emu.qemu();
+        
+        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu"]);
+        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+        self._qemu_break_on_symbol(qemu, "cli_loop");
         let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
             let qemu = emulator.qemu();
             // create a temp buffer with the input
@@ -409,34 +549,15 @@ impl MFuzzer {
             new_byte_in.extend([13].iter());
             let input_bytes = new_byte_in.target_bytes();
             let buf = input_bytes.as_slice();
-            unsafe {
-                match qemu.write_mem(libafl_fuzz_input_address, buf) {
-                    Err(_e) => {
-                        process::abort();
-                    },
-                    _ => {}
-                };
-                match qemu.run() {
-                    Ok(QemuExitReason::Breakpoint(_breakpoint)) => {
-                        warn!(self.flog, "Breakpoint hit: {:?}", _breakpoint); 
-                        if kasan_bug_report_breakpoint == _breakpoint {
-                            _ret_exit = ExitKind::Crash;
-                        } else if libafl_exit_ok_breakpoint == _breakpoint {
-                            _ret_exit = ExitKind::Ok;
-                        } else {
-                            _ret_exit = ExitKind::Ok;
-                        }
-                    },
-                    Ok(_r) => {
-                        _ret_exit = ExitKind::Ok
-                    },
-                    _ => {
-
-                        _ret_exit = ExitKind::Ok
-                    }
-                }
-            }
-            _ret_exit
+            match qemu.write_mem(libafl_fuzz_input_address, buf) {
+                Err(_e) => {
+                    process::abort();
+                },
+                _ => {}
+            };
+                        
+            let (ret, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+            ret
         };
 
         let mut feedback = feedback_or!(
@@ -452,10 +573,7 @@ impl MFuzzer {
                 &mut feedback,
                 &mut objective)
             .unwrap();
-
-        let scheduler = QueueScheduler::new();
-        // A fuzzer with feedbacks and a corpus scheduler
-        let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
+        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
         let mon = SimpleMonitor::new(|s| println!("{s}"));
 
         // The event manager handle the various events generated during the fuzzing loop
@@ -488,19 +606,44 @@ impl MFuzzer {
     }
 
     // -------------------------------------------------------------------------------------------
-    pub fn fuzz_uart(&self) {
+    pub fn fuzz_uart(&mut self) {
         info!(self.flog, "Fuzzing U-BOOT UART parser"); 
         // ----------------------------------------------------
         // Prepare the files and folders that will be needed later
-        let timeout = Duration::from_millis(2000);
-        let corpus_dirs = [PathBuf::from(self.input.clone())];
-        let mut crashes_dir = self.output.clone();
-        crashes_dir.push("crashes");
-        let objective_dir = PathBuf::from(crashes_dir);
-        let cores = Cores::from_cmdline("1-2").unwrap();
+        let timeout = Duration::from_millis(self.timeout);
+        let _to = self.timeout.clone();
+        info!(self.flog, "Timeout @ {_to:?}");
+        let cores = Cores::from_cmdline("0").unwrap();
         // ----------------------------------------------------
+        self._remove_old_output();
+        let mut shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
+        
 
-        self.remove_old_output();
+        let mut concolic_shmem = shm_provider.new_shmem(DEFAULT_SIZE * 2).unwrap();
+        
+
+
+
+// let mut __shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
+        let mut __cmplog_shmem =  shm_provider.uninit_on_shmem::<AflppCmpLogMap>().unwrap();
+        // let the forkserver know the shmid
+        unsafe {
+            __cmplog_shmem.write_to_env(SHM_CMPLOG_ENV_VAR).unwrap();
+        }
+        
+
+        
+
+
+
+
+
+
+
+
+
+
+        
 
         // ----------------------------------------------------
         // Load the U-BOOT binary
@@ -511,20 +654,12 @@ impl MFuzzer {
         ).unwrap();
 
         // Set a breakpoint to memory bugs found with KAsan
-        let libafl_fuzz_input_address = elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found") as GuestPhysAddr;
+        let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
         info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
-
-        let libafl_exit_ok_breakpoint = elf.resolve_symbol("libafl_exit_ok",0).expect("Symbol or env libafl_exit_ok not found") as GuestPhysAddr;
-        info!(self.flog, "libafl_exit_ok_breakpoint @ {libafl_exit_ok_breakpoint:#x}");
-
-        let cli_loop_breakpoint = elf.resolve_symbol("cli_loop",0,).expect("Symbol or env cli_loop not found") as GuestPhysAddr;
-        info!(self.flog, "cli_loop @ {cli_loop_breakpoint:#x}");
-
-        let kasan_bug_report_breakpoint = elf.resolve_symbol("kasan_bug_report_breakpoint",0).expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-        info!(self.flog, "kasan_bug_report_breakpoint @ {kasan_bug_report_breakpoint:#x}");
         // ----------------------------------------------------
         
-        let mut counter = 0;
+
+            
         let start_time = Instant::now();
         // Prepare the execution client
         let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {    
@@ -536,69 +671,42 @@ impl MFuzzer {
                 StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
                 CmpLogModule::default(),
             );
+            let __cmpmap = unsafe { AflppCmpLogMap::from_shmem(&mut __cmplog_shmem) };
+            let __cmplog_observer = AflppCmpLogObserver::new("aflpp_redqueen_obs", __cmpmap, true);
 
             // The time observer
             let time_observer = TimeObserver::new("time");
-            // Create an observation channel to keep track of the cmp operations
-            let cmplog_observer = CmpLogObserver::new("cmplog", true);
-            
+
             // Feedback in the universe of LibAFL, is the set of conditions that make an execution interesting
             let mut feedback = feedback_or!(
                 MaxMapFeedback::new(&edges_observer),
                 TimeFeedback::new(&time_observer),
-                TimeoutFeedback::new()
+                // TimeoutFeedback::new()
             );
 
-            // Objectives in the LibAFL universe, is th set of conditions that make an execution a crash
-            let mut objective = feedback_or_fast!(DiffExitKindFeedback::new());
+            // Objectives in the LibAFL universe, is the set of conditions that make an execution a crash
+            let mut objective = feedback_or_fast!(CrashFeedback::new());
 
             // create the emulator
             let emu = create_emulator(emulator_modules).expect("Could not create emulator");
             let qemu = emu.qemu();
-            // Set the breakpoint and immidiatelly run the first execution
-            qemu.set_breakpoint(cli_loop_breakpoint);
-            unsafe {
-                // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-                match qemu.run() {
-                    Ok(QemuExitReason::Breakpoint(addr)) => {
-                        info!(self.flog, "Breakpoint hit: {:?}", addr);
-                    }
-                    Err(e) => {
-                        warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                        panic!("Unexpected QEMU exit.");
-                    },
-                    _ => {
-                        panic!("Unknown error in QEMU run");
-                    }
-                }
-            }
-            qemu.remove_breakpoint(cli_loop_breakpoint);
-
-            qemu.set_breakpoint(kasan_bug_report_breakpoint);
-            // qemu.set_breakpoint(bootbreakpointbreakpoint);
-            qemu.set_breakpoint(libafl_exit_ok_breakpoint);
+            self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu", "do_poweroff", "sysreset_walk"]);
+            info!(self.flog, "Ok breakpoints set: {:?}", self.ok_breakpoints);
+            self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+            info!(self.flog, "Crash breakpoints set: {:?}", self.crash_breakpoints);
+            self._qemu_break_on_symbol(qemu, "cli_loop");
 
             let snap = qemu.create_fast_snapshot(true);
 
             // Save the snapshot
             // qemu.save_snapshot("uboot_snapshot", true);
             // Here is the harness, the code that will handle the input for every execution
-            let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+            let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
                 let qemu = emulator.qemu();
                 // create a temp buffer with the input
                 let mut new_byte_in = input.clone();
 
-                let mut _ret_exit: ExitKind = ExitKind::Ok;
                 let mut log_message: LogMessage = LogMessage::default();
-                let current_testcase: Option<Testcase<BytesInput>> = match state.current_testcase()  {
-                    Ok(t) => {
-                        Some(t.to_owned())
-                    },
-                    Err(e) => {
-                        error!(self.flog, "error getting test case: {:?}", e);
-                        None
-                    }
-                };
                 // add the next line (\n) character at the end of the input. This is combined with the 
                 // libafl code that was added to U-BOOt to handle the input:
                 // Here is the code itself that handles the input. It check s whether the previous character 
@@ -608,7 +716,7 @@ impl MFuzzer {
                 //        int libafl_get_next_buffer_char(void)
                 //        {
                 //            char _r = LIBAFL_FUZZ_INPUT_INTERNAL[LIBAFL_FUZZ_INPUT_INTERNAL_COUNTER++];
-                //            if(LIBAFL_PREVIOUS_CHAR == '\n') {
+                //            if(LIBAFL_PREVIOUS_CHAR == 10) {
                 //                libafl_exit_ok();
                 //                return -1;
                 //            }
@@ -616,142 +724,51 @@ impl MFuzzer {
                 //            return (int)_r;
                 //        }
                 //
-                new_byte_in.extend([13].iter());
+                new_byte_in.extend([10].iter());
                 let input_bytes = new_byte_in.target_bytes();
                 let buf = input_bytes.as_slice();
-                let mut _pc_reg: u64 = 0;
                 // run the input
                 unsafe {
                     match qemu.write_mem(libafl_fuzz_input_address, buf) {
-                            Err(_e) => {
-                                process::abort();
-                            },
-                            _ => {}
-                        };
-                    match qemu.run() {
-                        Ok(QemuExitReason::Breakpoint(_breakpoint)) => {
-                            warn!(self.flog, "Breakpoint hit: {:?}", _breakpoint); 
-                            log_message.breakpoint = _breakpoint;
-                            if kasan_bug_report_breakpoint == _breakpoint {
-                                log_message.breakpoint_name = Some("kasan_bug_report_breakpoint".to_string());
-                                _ret_exit = ExitKind::Crash;
-                            } else if libafl_exit_ok_breakpoint == _breakpoint {
-                                log_message.breakpoint_name = Some("libafl_exit_ok_breakpoint".to_string());
-                                _ret_exit = ExitKind::Ok;
-                            } else {
-                                _ret_exit = ExitKind::Ok;
-                            }
-                        },
-                        Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                            Signal::SigInterrupt,
-                        ))) => process::abort(),
-                        Ok(QemuExitReason::Crash) => {
-                            warn!(self.flog, "Crash crashed!");
-                            log_message.exit_reason = Some("QemuExitReason::Crash".to_string());
-                            _ret_exit = ExitKind::Crash;
-                        },
-                        Ok(QemuExitReason::SyncExit) => {
-                            warn!(self.flog, "SyncExit crashed!");
-                            log_message.exit_reason = Some("QemuExitReason::SyncExit".to_string());
-                            _ret_exit = ExitKind::Ok;
-                        },
-                        Ok(QemuExitReason::Timeout) => {
-                            warn!(self.flog, "Timeout crashed!");
-                            log_message.exit_reason = Some("QemuExitReason::Timeout".to_string());
-                            _ret_exit = ExitKind::Ok;
-                        },
                         Err(_e) => {
-                            log_message.exit_reason = Some(format!("{:?}", _e).to_string());
-                            _ret_exit = ExitKind::Ok;
+                            process::abort();
                         },
-                        _ => {
-                            log_message.exit_reason = Some("UNKNOWN".to_string());
-                            debug!(self.flog, "something not caught");
-                            _ret_exit = ExitKind::Ok;
-                        } 
+                        _ => {}
                     };
-                    // _pc_reg = qemu.read_reg(Regs::Pc).unwrap();
-                    debug!(self.flog, "restoring snapshot...");
-
+                    let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                     qemu.restore_fast_snapshot(snap);
-                    
-                    debug!(self.flog, "result: {:?}", _ret_exit);
-                    
-                    counter = counter + 1;
-                    let test_campaign_log: PathBuf = [self.output.clone(), PathBuf::from(TEST_CASES_LOG)].iter().collect();
-                    match fs::OpenOptions::new().create(true).append(true).open(test_campaign_log) {
-                        Ok(mut f) => {
-                            match current_testcase {
-                                Some(_) => {
-                                    match state.current_corpus_id() {
-                                        Ok(_) => {
-                                            let elapsed_time = start_time.elapsed();
-                                            let input_hash = generic_hash_std(input);
-                                            log_message.pc = _pc_reg;
-                                            log_message.result = _ret_exit;
-                                            log_message.elapsed_time = Some(elapsed_time);
-                                            log_message.input_hash = input_hash;
-
-                                            let mut log_json_string = serde_json::to_string(&log_message).unwrap();
-                                            log_json_string.push('\n');
-
-                                            match f.write(log_json_string.as_bytes()) {
-                                                Ok(r) => {
-                                                    debug!(self.flog, "new interesting test case saved. Saved {} bytes", r);
-                                                },
-                                                Err(r) => {
-                                                    error!(self.flog, "error saving input offset to file: {:?}", r);
-                                                }
-                                            }
-                                        },
-                                        Err(e) => {
-                                            error!(self.flog, "error current corpus: {:?}", e);
-                                        }
-                                    }
-                                },
-                                None => {
-                                    error!(self.flog, "there is no current testcase");
-                                }
-                            }
-                        },
-                        Err(e) => {
-                            error!(self.flog, "could not open file: {:?}", e);
-                        }
-                    };
-
-                    return _ret_exit;
+                    log_message.result = _ret_exit;
+                    log_message.exit_reason = Some(_exit_reason);
+                    log_message.breakpoint = _breakpoint;
+                    log_message.breakpoint_name = Some(_breakpoint_name);
+                    self._save_run_to_log_file(log_message, start_time, input.clone());
+                    _ret_exit
                 }
             };
 
-            let mut concolic_shmem = unix_shmem::UnixShMemProvider::new()
-                .unwrap()
-                .new_shmem(DEFAULT_SIZE * 2)
-                .unwrap();
-            // # Safety
-            // The only place we access this env from
-            unsafe {
-                concolic_shmem.write_to_env(DEFAULT_ENV_NAME).unwrap();
-            }
+            
 
             let concolic_observer = ConcolicObserver::new("concolic_obs", concolic_shmem.as_slice_mut());
            
             let mut corpus_dir = self.output.clone();
             corpus_dir.push("corpus");
+            let mut crashes_dir = self.output.clone();
+            crashes_dir.push("crashes");
             // The execution estate
             let mut state = StdState::new(
-                    // RNG
-                    StdRand::with_seed(current_nanos()),
-                    // Corpus that will be evolved, we keep it in memory for performance
-                    InMemoryOnDiskCorpus::new(corpus_dir).expect("Shiet not corpus_gen"),
-                    // Corpus in which we store solutions (crashes in this example),
-                    // on disk so the user can get them after stopping the fuzzer
-                    InMemoryOnDiskCorpus::with_meta_format(objective_dir.clone(), Some(OnDiskMetadataFormat::Json)).expect("Shiet not crashes"),
-                    // States of the feedbacks.
-                    // The feedbacks can report the data that should persist in the State.
-                    &mut feedback,
-                    // Same for objective feedbacks
-                    &mut objective)
-                .unwrap();
+                // RNG
+                StdRand::with_seed(current_nanos()),
+                // Corpus that will be evolved, we keep it in memory for performance
+                OnDiskCorpus::new(corpus_dir.clone()).expect("No corpus dir"),
+                // Corpus in which we store solutions (crashes in this example),
+                // on disk so the user can get them after stopping the fuzzer
+                OnDiskCorpus::new(crashes_dir.clone()).expect("No crashes dir"),
+                // States of the feedbacks.
+                // The feedbacks can report the data that should persist in the State.
+                &mut feedback,
+                // Same for objective feedbacks
+                &mut objective)
+            .unwrap();
             // A minimization+queue policy to get testcasess from the corpus
             let scheduler =
                 IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
@@ -766,27 +783,146 @@ impl MFuzzer {
             //      ByteIncMutator,
             //      ByteDecMutator,
             //      ByteNegMutator,
-            let havoc_mutator = StdMutationalStage::new(
-                HavocScheduledMutator::new(havoc_mutations())
+            // let havoc_mutator = StdMutationalStage::new(
+            //     HavocScheduledMutator::new(havoc_mutations())
+            // );
+
+            // let i2s_mutator = StdMutationalStage::new(
+            //     HavocScheduledMutator::new(tuple_list!(I2SRandReplace::new()))
+            // );  
+            // let i2s_mutator_2 = StdMutationalStage::new(
+            //     HavocScheduledMutator::new(tuple_list!(I2SRandReplaceBinonly::new()))
+            // );    
+
+            // let mut shmem_provider = UnixShMemProvider::new().unwrap();
+            // let mut shmem = shmem_provider
+            //     .new_shmem(AFL_DEFAULT_MAP_SIZE)
+            //     .unwrap();
+            // unsafe {
+            //     shmem.write_to_env(SHMEM_ENV_VAR).unwrap();
+            // }
+            // let shmem_buf = shmem.as_slice_mut();
+
+            // let edges_observer_2: StdMapObserver<'_, u8, false> = { unsafe { StdMapObserver::new("edges", shmem_buf) } };
+
+            // let tracing = ShadowTracingStage::new();
+            // Create an observation channel to keep track of the cmp operations
+            let cmplog_observer = CmpLogObserver::new("cmplog", true);
+            // let cmplog_observer = CmpLogObserver::new("cmplog_obs", true);
+
+            
+            let calibration_feedback = MaxMapFeedback::new(&edges_observer);
+
+
+
+
+
+
+        
+        // let __cmplog_ref = __cmplog_observer.handle();
+
+        let mut _edges_observer = create_edges_observer();
+
+
+        //     // Objectives in the LibAFL universe, is the set of conditions that make an execution a crash
+            
+            
+
+            let _emulator_modules = tuple_list!(
+                StdEdgeCoverageModule::builder().map_observer(_edges_observer.as_mut()).build().expect("Could not create modules"),
+                CmpLogModule::default(),
             );
 
-            let i2s_mutator = StdMutationalStage::new(
-                HavocScheduledMutator::new(tuple_list!(I2SRandReplace::new()))
-            );    
+            let _emu = create_emulator(_emulator_modules).unwrap();
 
-            let tracing = ShadowTracingStage::new();
 
-            let calibration_feedback = MaxMapFeedback::new(&edges_observer);
-            let mut stages = tuple_list!(
-                CalibrationStage::new(&calibration_feedback),
-                tracing,
-                // colorization,
-                SimpleConcolicMutationalStage::new(),
-                i2s_mutator,
-                havoc_mutator,
-                // alfrq_mutator
-            );            
-            info!(self.flog, "Initializing monitor");
+            let _qemu =  _emu.qemu();
+            // let _qemu = emu.driver()
+            let _snap = _qemu.create_fast_snapshot(true);
+            let mut _harness = |_emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, _input: &BytesInput| {
+                let _qemu = _emulator.qemu();
+                // create a temp buffer with the input
+                let mut new_byte_in = _input.clone();
+                new_byte_in.extend([10].iter());
+                let input_bytes = new_byte_in.target_bytes();
+                let buf = input_bytes.as_slice();
+                // run the input
+                unsafe {
+                    match _qemu.write_mem(libafl_fuzz_input_address, buf) {
+                        Err(_e) => {
+                            process::abort();
+                        },
+                        _ => {}
+                    };
+                    let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(_qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+                    _qemu.restore_fast_snapshot(_snap);
+                    _ret_exit
+                }
+            
+            };
+            let _timeout = Duration::from_millis(self.timeout);
+            let _time_observer = TimeObserver::new("time");
+            let mut _feedback = feedback_or!(
+                MaxMapFeedback::new(&_edges_observer),
+                TimeFeedback::new(&_time_observer),
+                // TimeoutFeedback::new()
+            );
+            let mut _objective = feedback_or_fast!(CrashFeedback::new());
+            // let mut _feedback = ();
+            // let mut _objective = ();
+            
+            let _scheduler =
+                    IndexesLenTimeMinimizerScheduler::new(&_edges_observer, QueueScheduler::new());
+            let mut _shmem_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
+            let mut _fuzzer = StdFuzzer::new(_scheduler, _feedback, _objective);
+            let _monitor = MultiMonitor::new(|s| println!("{s}"));
+            
+            // let _restorer = StateRestorer::new(__cmplog_shmem);
+            // let mut _mgr = RestartingEventManager::new(LlmpEventManager::new(
+            //     llmp, hooks, configuration, save_state));
+            let mut _state = StdState::new(
+                // RNG
+                StdRand::with_seed(current_nanos()),
+                // Corpus that will be evolved, we keep it in memory for performance
+                OnDiskCorpus::new(corpus_dir.clone()).expect("No corpus dir"),
+                // Corpus in which we store solutions (crashes in this example),
+                // on disk so the user can get them after stopping the fuzzer
+                OnDiskCorpus::new(crashes_dir.clone()).expect("No crashes dir"),
+                // States of the feedbacks.
+                // The feedbacks can report the data that should persist in the State.
+                &mut (),
+                // Same for objective feedbacks
+                &mut ())
+            .unwrap();
+            let mut _executor = QemuExecutor::new(
+                _emu,
+                &mut _harness,
+                tuple_list!(_edges_observer, _time_observer), // cmpredqueelog_observer
+                &mut _fuzzer,
+                &mut _state,
+                &mut mgr,
+                _timeout,
+            ).expect("Failed to create QemuExecutor");
+            // let _executor = ShadowExecutor::new(_executor, tuple_list!(__cmplog_observer));
+
+
+
+
+
+
+
+        
+        // Setup a basic mutator with a mutational stage
+            // let havoc_mutation =
+            //     HavocScheduledMutator::new(havoc_mutations());
+            // let colorization = ColorizationStage::new(&edges_observer);
+            
+            
+            // Setup a randomic Input2State stage
+            // let rq: MultiMutationalStage<_, _, BytesInput, _, _, _> =
+            //     MultiMutationalStage::new(AflppRedQueen::with_cmplog_options(true, true));
+                
+                      
 
             // let monitor = SimpleMonitor::new(|s| println!("{s}"));
 
@@ -803,36 +939,48 @@ impl MFuzzer {
             
             executor.break_on_timeout();
 
-            let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer, concolic_observer));
+            let concolic_obs_handle = concolic_observer.handle();
+
+            let mut sh_executor1 = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
+            // let sh_executor2 = ShadowExecutor::new(_executor, tuple_list!(concolic_observer));
+            // let _aflpp_tracing = AflppCmplogTracingStage::new(sh_executor2, __cmplog_ref);
+            // let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
+            // let concolic_tracing_stage = ;
+            let mut stages = tuple_list!(
+                CalibrationStage::new(&calibration_feedback),
+                ConcolicTracingStage::new(TracingStage::new(_executor), concolic_obs_handle),
+                // colorization,
+                SimpleConcolicMutationalStage::new(),
+                // _aflpp_tracing,
+                // rq,
+                // StdMutationalStage::new(havoc_mutation)
+                // StdMutationalStage::new(token_mutator)
+                // i2s_mutator,
+                // i2s_mutator_2
+                // havoc_mutator,
+                // alfrq_mutator
+            );  
 
             if state.must_load_initial_inputs() {
                 state
-                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &corpus_dirs)
+                    .load_initial_inputs(&mut fuzzer, &mut sh_executor1, &mut mgr, &[self.input.clone()])
                     .unwrap_or_else(|_| {
-                        println!("Failed to load initial corpus at {:?}", &corpus_dirs);
+                        println!("Failed to load initial corpus.");
                         process::exit(0);
                     });
-                error!(self.flog, "We imported {} inputs from disk.", state.corpus().count());
             }
 
             fuzzer
-                .fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)
+                .fuzz_loop(&mut stages, &mut sh_executor1, &mut state, &mut mgr)
                 .expect("Oh shit");               
-            
             Ok(())
         };
-        // Shared memort provider
-        let shmem_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
-
-        let monitor = MultiMonitor::new(|s| debug!(self.flog, "{s}"));
-
-        let broker_port = 1337;
-
+        let mon = MultiMonitor::new(|s| println!("{s}"));
         match Launcher::builder()
-            .shmem_provider(shmem_provider)
-            .broker_port(broker_port)
+            .shmem_provider(shm_provider)
+            .broker_port(BROKER_PORT)
             .configuration(EventConfig::from_build_id())
-            .monitor(monitor)
+            .monitor(mon)
             .run_client(&mut run_client)
             .cores(&cores)
             .build()
@@ -846,16 +994,108 @@ impl MFuzzer {
         }
     }
 
-    pub fn coverage_dump_uart(&self, corpus_dir_input: PathBuf, log_file: PathBuf) {
+    // fn _create_aflpp_qemu_executor(&self) -> Option<impl Executor> { 
+    //     // ----------------------------------------------------
+    //     // Load the U-BOOT binary
+    //     let mut elf_buffer = Vec::new();
+    //     let elf = EasyElf::from_file(
+    //         env::var("KERNEL").expect("KERNEL env not set"),
+    //         &mut elf_buffer,
+    //     ).unwrap();
+
+    //     // Set a breakpoint to memory bugs found with KAsan
+    //     let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
+    //     info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
+    //     // ----------------------------------------------------
+    //     let mut edges_observer = create_edges_observer();
+
+    //     let emulator_modules = tuple_list!(
+    //         StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
+    //         CmpLogModule::default(),
+    //     );
+    //     let emu = create_emulator(emulator_modules).expect("Could not create emulator");
+    //     let qemu = emu.qemu();
+    //     let snap = qemu.create_fast_snapshot(true);
+    //     let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+    //         let qemu = emulator.qemu();
+    //         // create a temp buffer with the input
+    //         let mut new_byte_in = input.clone();
+    //         new_byte_in.extend([10].iter());
+    //         let input_bytes = new_byte_in.target_bytes();
+    //         let buf = input_bytes.as_slice();
+    //         // run the input
+    //         unsafe {
+    //             match qemu.write_mem(libafl_fuzz_input_address, buf) {
+    //                 Err(_e) => {
+    //                     process::abort();
+    //                 },
+    //                 _ => {}
+    //             };
+    //             let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+    //             qemu.restore_fast_snapshot(snap);
+    //             _ret_exit
+    //         }
+        
+    //     };
+    //     let timeout = Duration::from_millis(self.timeout);
+    //     let time_observer = TimeObserver::new("time");
+    //     let mut feedback = ();
+    //     let mut objective = ();
+        
+    //     let scheduler =
+    //             IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
+    //     let mut shmem_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
+    //     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
+    //     let monitor = MultiMonitor::new(|s| println!("{s}"));
+    //     let (state, mut mgr) =
+    //         match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider, true) {
+    //             // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
+    //             Ok(res) => res,
+    //             Err(err) => match err {
+    //                 Error::ShuttingDown => {
+    //                     return None;
+    //                 }
+    //                 _ => {
+    //                     panic!("Failed to setup the restarter: {err}");
+    //                 }
+    //             },
+    //         };
+
+    //     let mut state = StdState::new(
+    //         // RNG
+    //         StdRand::with_seed(current_nanos()),
+    //         // Corpus that will be evolved, we keep it in memory for performance
+    //         InMemoryCorpus::new(),
+    //         // Corpus in which we store solutions (crashes in this example),
+    //         // on disk so the user can get them after stopping the fuzzer
+    //         InMemoryCorpus::new(),
+    //         // States of the feedbacks.
+    //         // The feedbacks can report the data that should persist in the State.
+    //         &mut feedback,
+    //         // Same for objective feedbacks
+    //         &mut objective)
+    //     .unwrap();
+    //     let mut executor = QemuExecutor::new(
+    //         emu,
+    //         &mut harness,
+    //         tuple_list!(edges_observer, time_observer), // cmpredqueelog_observer
+    //         &mut fuzzer,
+    //         &mut state,
+    //         &mut mgr,
+    //         timeout,
+    //     ).expect("Failed to create QemuExecutor");
+    //     Some(executor)
+    // }
+
+    pub fn coverage_dump_uart(&mut self, corpus_dir_input: PathBuf, log_file: PathBuf) {
         info!(self.flog, "Dump U-BOOT UART coverage");
 
-        let timeout = Duration::from_millis(500);
+        let timeout = Duration::from_millis(self.timeout);
         let corpus_dir = corpus_dir_input.clone();
         // ----------------------------------------------------
 
-        self.remove_old_output();
+        self._remove_old_output();
 
-        // ----------------------------------------------------
         // Load the U-BOOT binary
         let mut elf_buffer = Vec::new();
         let elf = EasyElf::from_file(
@@ -864,17 +1104,10 @@ impl MFuzzer {
         ).unwrap();
 
         // Set a breakpoint to memory bugs found with KAsan
-        let libafl_fuzz_input_address = elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found") as GuestPhysAddr;
+        let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
         info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
 
-        let libafl_exit_ok_breakpoint = elf.resolve_symbol("libafl_exit_ok",0).expect("Symbol or env libafl_exit_ok not found") as GuestPhysAddr;
-        info!(self.flog, "libafl_exit_ok_breakpoint @ {libafl_exit_ok_breakpoint:#x}");
-
-        let cli_loop_breakpoint = elf.resolve_symbol("cli_loop",0,).expect("Symbol or env cli_loop not found") as GuestPhysAddr;
-        info!(self.flog, "cli_loop @ {cli_loop_breakpoint:#x}");
-
-        let kasan_bug_report_breakpoint = elf.resolve_symbol("kasan_bug_report_breakpoint",0).expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-        info!(self.flog, "kasan_bug_report_breakpoint @ {kasan_bug_report_breakpoint:#x}");
+        // ----------------------------------------------------
 
         let mut feedback = ();
         let mut objective = ();
@@ -893,6 +1126,8 @@ impl MFuzzer {
         let paths = fs::read_dir(&corpus_dir);
 
         debug!(self.slog, "Searching for input metadata in the logfile");
+
+        // --------------------------------------------------------------------------------- Load inputs into fuzzer memory
         let input_to_offsets: HashMap<u64, (usize, Option<Duration>)> = MFuzzer::find_log_input_entry(log_file.clone());
         for path in paths.unwrap() {
             match path {
@@ -933,6 +1168,7 @@ impl MFuzzer {
                 }
             }
         }
+        // -----------------------------------------------------------------------------------------------------------------
         state.add_metadata(ReplayRestarterMetadata::new());
         let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
 
@@ -946,34 +1182,11 @@ impl MFuzzer {
 
         let qemu = emu.qemu();
 
-        qemu.set_breakpoint(cli_loop_breakpoint);
-        unsafe {
-            // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-            match qemu.run() {
-                Ok(QemuExitReason::Breakpoint(addr)) => {
-                    info!(self.flog, "Breakpoint hit: {:?}", addr);
-                }
-                Err(e) => {
-                    warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                    panic!("Unexpected QEMU exit.");
-                },
-                _ => {
-                    panic!("Unknown error in QEMU run");
-                }
-            }
-        }
-        // Remove now the breakpoint to avoid hitting in the next executions
-        qemu.remove_breakpoint(cli_loop_breakpoint);
+        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu"]);
+        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+        self._qemu_break_on_symbol(qemu, "cli_loop");
 
-        qemu.set_breakpoint(kasan_bug_report_breakpoint);
-        // qemu.set_breakpoint(bootbreakpointbreakpoint);
-        qemu.set_breakpoint(libafl_exit_ok_breakpoint);
-
-        let snap = qemu.create_fast_snapshot(true);
-
-        // Save the snapshot
-        qemu.save_snapshot("uboot_snapshot", true);
-        
+        let snap = qemu.create_fast_snapshot(true);        
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
             let qemu = emulator.qemu();
@@ -981,27 +1194,12 @@ impl MFuzzer {
             let mut new_byte_in = input.clone();
 
             let mut _ret_exit: ExitKind = ExitKind::Ok;
-            // let mut log_message: LogMessage = LogMessage::default();
-            // let current_testcase: Option<Testcase<BytesInput>> = match state.current_testcase()  {
-            //     Ok(t) => {
-            //         Some(t.to_owned())
-            //     },
-            //     Err(e) => {
-            //         error!(self.flog, "error getting test case: {:?}", e);
-            //         None
-            //     }
-            // };
 
-            new_byte_in.extend([13].iter());
+            new_byte_in.extend([10].iter());
             let input_bytes = new_byte_in.target_bytes();
             let buf = input_bytes.as_slice();
-            let mut _pc_reg: u64 = 0;
 
-            debug!(self.flog, "Input buf: {:?}", String::from_utf8_lossy(buf));
-            // let ftbfs = File::open(self.fit_image.clone()).unwrap();
-            // let mut fit_image_buff: Vec<u8> = Vec::new();
-            // let mut buf_reads = BufReader::new(ftbfs);
-            // buf_reads.read_to_end(&mut fit_image_buff).unwrap();
+            info!(self.flog, "Input buf: {:?}", String::from_utf8_lossy(buf));
             unsafe {
                 match qemu.write_mem(libafl_fuzz_input_address, buf) {
                     Err(_e) => {
@@ -1009,34 +1207,9 @@ impl MFuzzer {
                     },
                     _ => {}
                 };
-                match qemu.run() {
-                    Ok(QemuExitReason::Breakpoint(_b)) => {
-                        warn!(self.flog, "Breakpoint hit: {:#x?}", _b); 
-                    },
-                    Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                        Signal::SigInterrupt,
-                    ))) => process::abort(),
-                    Ok(QemuExitReason::Crash) => {
-                        warn!(self.flog, "Crash crashed!");
-                    },
-                    Ok(QemuExitReason::SyncExit) => {
-                        warn!(self.flog, "SyncExit crashed!");
-                    },
-                    Ok(QemuExitReason::Timeout) => {
-                        warn!(self.flog, "Timeout crashed!");
-                    },
-                    Err(_e) => {
-                        panic!("QEMU unexpected error: {:?}", _e);
-                    },
-                    _ => {
-                        debug!(self.flog, "something not caught");
-                    } 
-                }
-            
-                debug!(self.flog, "Restoring snapshot...");
+                let (_ret_exit, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                 qemu.restore_fast_snapshot(snap);
-                debug!(self.flog, "Returning OK");
-                ExitKind::Ok
+                _ret_exit
             }
         };
         
@@ -1064,7 +1237,6 @@ impl MFuzzer {
         stage
             .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
             .unwrap();
-        
     }
 
 
@@ -1094,39 +1266,12 @@ impl MFuzzer {
         hm
     }
 
-    pub fn coverage_dump_fit(&self, corpus_dir_input: PathBuf, log_file: PathBuf) {
+    pub fn coverage_dump_fit(&mut self, corpus_dir_input: PathBuf, log_file: PathBuf) {
         info!(self.flog, "Dump U-BOOT FIT coverage");
 
-        let timeout = Duration::from_millis(500);
+        let timeout = Duration::from_millis(self.timeout);
         let corpus_dir = corpus_dir_input.clone();
 
-        // ----------------------------------------------------
-        // Load the U-BOOT binary
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            env::var("KERNEL").expect("KERNEL env not set"),
-            &mut elf_buffer,
-        ).unwrap();
-
-        // --------------------------------------------------------------------------------------------------------
-        // Setup breakpoints
-        let do_bootm_breakpoint = elf.resolve_symbol("do_bootm",0).expect("Symbol or env do_bootm not found") as GuestPhysAddr;
-        info!(self.flog, "do_bootm @ {do_bootm_breakpoint:#x}");
-        
-        let kasan_bug_report_breakpoint = elf.resolve_symbol("kasan_bug_report_breakpoint",0).expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-        info!(self.flog, "kasan_bug_report_breakpoint @ {kasan_bug_report_breakpoint:#x}");
-
-        let do_reset_breakpoint = elf.resolve_symbol("do_reset",0).expect("Symbol or env do_reset not found") as GuestPhysAddr;
-        info!(self.flog, "do_reset @ {do_reset_breakpoint:#x}");
-
-        let reset_cpu_breakpoint = elf.resolve_symbol("reset_cpu",0).expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
-        info!(self.flog, "reset_cpu @ {reset_cpu_breakpoint:#x}");
-
-        let image_verified_breakpoint = elf.resolve_symbol("successful_image_verification_breakpoint",0).expect("Symbol or env image_verified_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "image_verified @ {image_verified_breakpoint:#x}");
-
-        let bootm_disable_interrupts_breakpoint = elf.resolve_symbol("bootm_disable_interrupts",0).expect("Symbol or env bootm_disable_interrupts_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "do_bootm @ {bootm_disable_interrupts_breakpoint:#x}");
 
         let mut feedback = ();
         let mut objective = ();
@@ -1203,41 +1348,16 @@ impl MFuzzer {
         let emu = create_emulator(emulator_modules).expect("Could not create emulator");
 
         let qemu = emu.qemu();
-
-        qemu.set_breakpoint(do_bootm_breakpoint);
-        unsafe {
-            // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-            match qemu.run() {
-                Ok(QemuExitReason::Breakpoint(addr)) => {
-                    info!(self.flog, "Breakpoint hit: {:?}", addr);
-                }
-                Err(e) => {
-                    warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                    panic!("Unexpected QEMU exit.");
-                },
-                _ => {
-                    panic!("Unknown error in QEMU run");
-                }
-            }
-        }
-        // Remove now the breakpoint to avoid hitting in the next executions
-        qemu.remove_breakpoint(do_bootm_breakpoint);
+        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["successful_image_verification_breakpoint", "do_reset", "reset_cpu", "bootm_disable_interrupts"]);
+        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+        
+        self._qemu_break_on_symbol(qemu, "do_bootm");
 
         info!(self.flog, "Loading FIT image to emulator");
         qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
         let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
 
-        qemu.set_breakpoint(kasan_bug_report_breakpoint);
-        qemu.set_breakpoint(reset_cpu_breakpoint);
-        qemu.set_breakpoint(do_reset_breakpoint);
-        qemu.set_breakpoint(image_verified_breakpoint);
-        qemu.set_breakpoint(bootm_disable_interrupts_breakpoint);
-
         let snap = qemu.create_fast_snapshot(true);
-
-        // Save the snapshot
-        qemu.save_snapshot("uboot_snapshot", true);
-        
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
             let qemu = emulator.qemu();
@@ -1283,34 +1403,9 @@ impl MFuzzer {
                     },
                     _ => {}
                 };
-                match qemu.run() {
-                    Ok(QemuExitReason::Breakpoint(_b)) => {
-                        warn!(self.flog, "Breakpoint hit: {:#x?}", _b); 
-                    },
-                    Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                        Signal::SigInterrupt,
-                    ))) => process::abort(),
-                    Ok(QemuExitReason::Crash) => {
-                        warn!(self.flog, "Crash crashed!");
-                    },
-                    Ok(QemuExitReason::SyncExit) => {
-                        warn!(self.flog, "SyncExit crashed!");
-                    },
-                    Ok(QemuExitReason::Timeout) => {
-                        warn!(self.flog, "Timeout crashed!");
-                    },
-                    Err(_e) => {
-                        panic!("QEMU unexpected error: {:?}", _e);
-                    },
-                    _ => {
-                        debug!(self.flog, "something not caught");
-                    } 
-                }
-            
-                debug!(self.flog, "Restoring snapshot...");
+                let (_ret_exit, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                 qemu.restore_fast_snapshot(snap);
-                debug!(self.flog, "Returning OK");
-                ExitKind::Ok
+                _ret_exit
             }
         };
         
@@ -1341,75 +1436,20 @@ impl MFuzzer {
     }
 
     // -------------------------------------------------------------------------------------------
-    pub fn fuzz_fit_image(&self) {   
+    pub fn fuzz_fit_image(&mut self) {   
         info!(self.flog, "Fuzzing U-BOOT FIT"); 
         // ---------------------------------------------------------------
-        let timeout = Duration::from_millis(1000);
-        let corpus_dirs = PathBuf::from(self.input.clone());
-        let mut crashes_dir = self.output.clone();
-        crashes_dir.push("crashes");
-        let objective_dir = PathBuf::from(crashes_dir);
-        let cores = Cores::from_cmdline("1-2").unwrap();
+        let timeout = Duration::from_millis(self.timeout);
+        let cores = Cores::from_cmdline("1").unwrap();
         // ---------------------------------------------------------------
+        self._remove_old_output();
 
-        self.remove_old_output();
-
-        let corpus_files = corpus_dirs
-            .read_dir()
-            .expect("Failed to read corpus dir")
-            .collect::<Result<Vec<DirEntry>, io::Error>>()
-            .expect("Failed to read dir entry");
-
-        let num_files = corpus_files.len();
-        let num_cores = cores.ids.len();
-        let files_per_core = (num_files as f64 / num_cores as f64).ceil() as usize;
-
-        info!(self.flog, "corpus_dirs: {:?}", corpus_dirs); 
-        info!(self.flog, "objective_dir: {:?}", objective_dir);
-        info!(self.flog, "MAX_INPUT_SIZE: {:?}", MAX_INPUT_SIZE);
-
-        // ----------------------------------------------------
-        // Load the U-BOOT binary
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            env::var("KERNEL").expect("KERNEL env not set"),
-            &mut elf_buffer,
-        ).unwrap();
-
-        // --------------------------------------------------------------------------------------------------------
-        // Setup breakpoints
-        let do_bootm_breakpoint = elf.resolve_symbol("do_bootm",0).expect("Symbol or env do_bootm not found") as GuestPhysAddr;
-        info!(self.flog, "do_bootm @ {do_bootm_breakpoint:#x}");
-        
-        let kasan_bug_report_breakpoint = elf.resolve_symbol("kasan_bug_report_breakpoint",0).expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-        info!(self.flog, "kasan_bug_report_breakpoint @ {kasan_bug_report_breakpoint:#x}");
-
-        let do_reset_breakpoint = elf.resolve_symbol("do_reset",0).expect("Symbol or env do_reset not found") as GuestPhysAddr;
-        info!(self.flog, "do_reset @ {do_reset_breakpoint:#x}");
-
-        let reset_cpu_breakpoint = elf.resolve_symbol("reset_cpu",0).expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
-        info!(self.flog, "reset_cpu @ {reset_cpu_breakpoint:#x}");
-
-        let image_verified_breakpoint = elf.resolve_symbol("successful_image_verification_breakpoint",0).expect("Symbol or env image_verified_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "image_verified @ {image_verified_breakpoint:#x}");
-
-        let bootm_disable_interrupts_breakpoint = elf.resolve_symbol("bootm_disable_interrupts",0).expect("Symbol or env bootm_disable_interrupts_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "do_bootm @ {bootm_disable_interrupts_breakpoint:#x}");
-        // --------------------------------------------------------------------------------------------------------
         let start_time = Instant::now();
         // Create the execution client
         let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
             // Observes the code block limits of the current fuzzing state. The more code blocks are run the more
             // edges have been observed
-            let mut edges_observer = unsafe {
-                HitcountsMapObserver::new(VariableMapObserver::from_mut_slice(
-                    "edges",
-                    OwnedMutSlice::from_raw_parts_mut(edges_map_mut_ptr(), EDGES_MAP_DEFAULT_SIZE),
-                    &raw mut MAX_EDGES_FOUND,
-                ))
-                .track_indices()
-            };
-
+            let mut edges_observer = create_edges_observer();
             // Setup the emulator modules
             let emulator_modules = tuple_list!(
                 // DrCovModule::builder().path(cov_path).build(),
@@ -1436,30 +1476,13 @@ impl MFuzzer {
             // A feedback to choose if an input is a solution or not
             let mut objective = feedback_or_fast!(CrashFeedback::new());
 
-
             let emu = create_emulator(emulator_modules).expect("Could not create emulator");
 
             let qemu = emu.qemu();
-            // Set the breakpoint and immidiatelly run the first execution
-            qemu.set_breakpoint(do_bootm_breakpoint);
-            unsafe {
-                // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-                match qemu.run() {
-                    Ok(QemuExitReason::Breakpoint(addr)) => {
-                        info!(self.flog, "Breakpoint hit: {:?}", addr);
-                    }
-                    Err(e) => {
-                        warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                        panic!("Unexpected QEMU exit.");
-                    },
-                    _ => {
-                        panic!("Unknown error in QEMU run");
-                    }
-                }
-            }
-            // Remove now the breakpoint to avoid hitting in the next executions
-            qemu.remove_breakpoint(do_bootm_breakpoint);
-
+            self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["successful_image_verification_breakpoint", "do_reset", "reset_cpu", "bootm_disable_interrupts"]);
+            self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+            
+            self._qemu_break_on_symbol(qemu, "do_bootm");
             // -----------------------------------------------------------------------------------------
             // Load the image in the emulator memory
             let ftbfs = File::open(self.fit_image.clone()).unwrap();
@@ -1467,25 +1490,12 @@ impl MFuzzer {
             let mut buf_reads = BufReader::new(ftbfs);
             buf_reads.read_to_end(&mut fit_image_buff).unwrap();
 
-            info!(self.flog, "Loading FIT image to emulator");
             qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
-            info!(self.flog, "Loading FIT image node offsets");
             let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
             // -----------------------------------------------------------------------------------------
 
-            // Set the rest of the breakpoints that will catch potential crashes
-            // qemu.set_breakpoint(ret_addr);
-            qemu.set_breakpoint(kasan_bug_report_breakpoint);
-            qemu.set_breakpoint(reset_cpu_breakpoint);
-            qemu.set_breakpoint(do_reset_breakpoint);
-            qemu.set_breakpoint(image_verified_breakpoint);
-            qemu.set_breakpoint(bootm_disable_interrupts_breakpoint);
-
-            let mut counter = 0;
             let snap = qemu.create_fast_snapshot(true);
 
-            // Save the snapshot
-            qemu.save_snapshot("uboot_snapshot", true);
             let mut harness =
                 |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
                 let qemu = emulator.qemu();
@@ -1495,18 +1505,6 @@ impl MFuzzer {
                 let buf = target.as_slice();
 
                 let mut log_message: LogMessage = LogMessage::default();
-                let mut breakpoint_hit = false;
-
-                let mut ret: ExitKind = ExitKind::Ok;
-                let current_testcase: Option<Testcase<BytesInput>> = match state.current_testcase()  {
-                    Ok(t) => {
-                        Some(t.to_owned())
-                    },
-                    Err(e) => {
-                        error!(self.flog, "error getting test case: {:?}", e);
-                        None
-                    }
-                };                
                 let fit_offset = match state.metadata_map().get::<FitImageInputOffsetMeta>() {
                     Some(_o) => {
                         log_message.offset = _o.offset;
@@ -1525,7 +1523,6 @@ impl MFuzzer {
                     }                            
                 };
 
-                debug!(self.flog, "input buf: {:?}", String::from_utf8_lossy(buf));
                 // let ftbfs = File::open(self.fit_image.clone()).unwrap();
                 // let mut fit_image_buff: Vec<u8> = Vec::new();
                 // let mut buf_reads = BufReader::new(ftbfs);
@@ -1546,183 +1543,31 @@ impl MFuzzer {
                         },
                         _ => {}
                     };
-                    match qemu.run() {
-                        Ok(QemuExitReason::Breakpoint(_b)) => {
-                            warn!(self.flog, "Breakpoint hit: {:?}", _b); 
-                            log_message.breakpoint = _b;
-                            breakpoint_hit = true;
-                        },
-                        Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                            Signal::SigInterrupt,
-                        ))) => process::abort(),
-                        Ok(QemuExitReason::Crash) => {
-                            warn!(self.flog, "Crash crashed!");
-                            log_message.exit_reason = Some("QemuExitReason::Crash".to_string());
-                            ret = ExitKind::Ok;
-                        },
-                        Ok(QemuExitReason::SyncExit) => {
-                            warn!(self.flog, "SyncExit crashed!");
-                            log_message.exit_reason = Some("QemuExitReason::SyncExit".to_string());
-                            ret = ExitKind::Ok;
-                        },
-                        Ok(QemuExitReason::Timeout) => {
-                            warn!(self.flog, "Timeout crashed!");
-                            log_message.exit_reason = Some("QemuExitReason::Timeout".to_string());
-                            ret = ExitKind::Ok;
-                        },
-                        Err(_e) => {
-                            log_message.exit_reason = Some(format!("{:?}", _e).to_string());
-                            panic!("QEMU unexpected error: {:?}", _e);
-                        },
-                        _ => {
-                            log_message.exit_reason = Some("UNKNOWN".to_string());
-                            debug!(self.flog, "something not caught");
-                            ret = ExitKind::Ok;
-                        } 
-                    }
-                    debug!(self.flog, "cpu nums: {:?}", qemu.num_cpus());
-                    let mut _pc_reg: u64 = 0;
-
-                    let mut pcs = (0..qemu.num_cpus())
-                        .map(|i| qemu.cpu_from_index(i).unwrap())
-                        .map(|cpu| -> Result<u64, QemuRWError> { 
-                            debug!(self.flog, "core: {:?}", cpu.index());
-                            cpu.read_reg(Regs::Pc)
-                        });
-
-                    // If breakpoint was hit let's find which was this breakpoint
-                    if breakpoint_hit {     
-                        ret = match pcs
-                            .find(|pc| {
-                                debug!(self.flog, "program counter: {:#x}", pc.clone().unwrap());
-                                if kasan_bug_report_breakpoint == pc.clone().unwrap() {
-                                    log_message.breakpoint_name = Some("kasan_bug_report_breakpoint".to_string());
-                                    true
-                                } else if bootm_disable_interrupts_breakpoint == pc.clone().unwrap() {
-                                    log_message.breakpoint_name = Some("bootm_disable_interrupts_breakpoint".to_string());
-                                    true
-                                } else if reset_cpu_breakpoint == pc.clone().unwrap() {
-                                    log_message.breakpoint_name = Some("reset_cpu_breakpoint".to_string());
-                                    true
-                                } else if do_reset_breakpoint == pc.clone().unwrap() {
-                                    log_message.breakpoint_name = Some("do_reset_breakpoint".to_string());
-                                    true
-                                } else if image_verified_breakpoint == pc.clone().unwrap() {
-                                    log_message.breakpoint_name = Some("image_verified_breakpoint".to_string());
-                                    true
-                                } 
-                                else {
-                                    false 
-                                }
-                            })
-                        {
-                            Some(_addr) => {
-                                let addr = _addr.unwrap(); 
-                                
-                                if addr == kasan_bug_report_breakpoint {
-                                    ExitKind::Crash
-                                } else if addr == reset_cpu_breakpoint {
-                                    ExitKind::Ok
-                                } else if addr == bootm_disable_interrupts_breakpoint {
-                                    ExitKind::Ok
-                                } else if addr == do_reset_breakpoint {
-                                    ExitKind::Ok
-                                } else if addr == image_verified_breakpoint {
-                                    ExitKind::Ok
-                                } 
-                                else {
-                                    debug!(self.flog, "No breakpoint was hit");
-                                    ExitKind::Ok
-                                }
-                            },
-                            None => {
-                                debug!(self.flog, "None of the set breakpoints was hit. Exit ok");
-                                ExitKind::Ok
-                            },
-                        };
-                    }
-                    debug!(self.flog, "restoring snapshot...");
-                    _pc_reg = qemu.read_reg(Regs::Pc).unwrap();
-                    qemu.restore_fast_snapshot(snap);
+                    let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                     
-
-                    debug!(self.flog, "result: {:?}", ret);
-
-                    // Write a single line of the events taht took place in the current executioin to the file testcase_to_offsets.txt
-                    // TODO: make the file name dynamic, specified by the user
-                    let test_campaign_log: PathBuf = [self.output.clone(), PathBuf::from(TEST_CASES_LOG)].iter().collect();
-                    match fs::OpenOptions::new().create(true).append(true).open(test_campaign_log) {
-                        Ok(mut f) => {
-                            match current_testcase {
-                                Some(_) => {
-                                    match state.current_corpus_id() {
-                                        Ok(_) => {
-                                            let elapsed_time = start_time.elapsed();
-                                            let input_hash = generic_hash_std(input);
-                                            log_message.pc = _pc_reg;
-                                            log_message.result = ret;
-                                            log_message.elapsed_time = Some(elapsed_time);
-                                            log_message.input_hash = input_hash;
-
-                                            let mut log_json_string = serde_json::to_string(&log_message).unwrap();
-                                            log_json_string.push('\n');
-
-                                            match f.write(log_json_string.as_bytes()) {
-                                                Ok(r) => {
-                                                    debug!(self.flog, "new interesting test case saved. Saved {} bytes", r);
-                                                },
-                                                Err(r) => {
-                                                    error!(self.flog, "error saving input offset to file: {:?}", r);
-                                                }
-                                            }
-                                        },
-                                        Err(e) => {
-                                            error!(self.flog, "error current corpus: {:?}", e);
-                                        }
-                                    }
-                                },
-                                None => {
-                                    error!(self.flog, "there is no current testcase");
-                                }
-                            }
-                        },
-                        Err(e) => {
-                            error!(self.flog, "could not open file: {:?}", e);
-                        }
-                    };
-                    counter = counter + 1;
-                    ret
+                    qemu.restore_fast_snapshot(snap);
+                    log_message.result = _ret_exit;
+                    log_message.exit_reason = Some(_exit_reason);
+                    log_message.breakpoint = _breakpoint;
+                    log_message.breakpoint_name = Some(_breakpoint_name);
+                    self._save_run_to_log_file(log_message, start_time, input.clone());
+                    _ret_exit
                 }
             };
 
-            let core_id = _client_description.core_id();
-            let core_idx = cores
-                .position(core_id)
-                .expect("Failed to get core index");
-
-            let files: Vec<PathBuf> = corpus_files
-                .iter()
-                .skip(files_per_core * core_idx)
-                .take(files_per_core)
-                .map(|x| x.path())
-                .collect::<Vec<PathBuf>>();
-
-            if files.is_empty() {
-                mgr.send_exiting().unwrap();
-                Err(Error::ShuttingDown)?
-            }
-
             let mut corpus_dir = self.output.clone();
             corpus_dir.push("corpus");
+            let mut crashes_dir = self.output.clone();
+            crashes_dir.push("crashes");
             // If not restarting, create a State from scratch
             let mut state = StdState::new(
                     // RNG
                     StdRand::with_seed(current_nanos()),
                     // Corpus that will be evolved, we keep it in memory for performance
-                    InMemoryOnDiskCorpus::new(corpus_dir).expect("Shiet not corpus_gen"),
+                     InMemoryOnDiskCorpus::new(corpus_dir.clone()).expect("No corpus dir"),
                     // Corpus in which we store solutions (crashes in this example),
                     // on disk so the user can get them after stopping the fuzzer
-                    InMemoryOnDiskCorpus::with_meta_format(objective_dir.clone(), Some(OnDiskMetadataFormat::Json)).expect("Shiet not crashes"),
+                    InMemoryOnDiskCorpus::new(crashes_dir.clone()).expect("No crashes dir"),
                     // States of the feedbacks.
                     // The feedbacks can report the data that should persist in the State.
                     &mut feedback,
@@ -1738,7 +1583,7 @@ impl MFuzzer {
             let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
             // Setup an havoc mutator with a mutational stage
-            let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
+            // let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
             // let redqueen_mut = MultiMutationalStage::new(AflppRedQueen::new());
             // let colorization = ColorizationStage::new(&edges_observer);
             let i2s_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
@@ -1764,7 +1609,7 @@ impl MFuzzer {
                 tracing,
                 SimpleConcolicMutationalStage::new(),
                 i2s_mutator,
-                havoc_mutator,
+                // havoc_mutator,
             );
             info!(self.flog, "Initializing monitor");
 
@@ -1785,13 +1630,15 @@ impl MFuzzer {
             let mut executor = ShadowExecutor::new(
                 executor,
                 tuple_list!(cmplog_observer, concolic_observer));
+            // let mut executor = ShadowExecutor::new(
+            //     executor,
+            //     tuple_list!(cmplog_observer));
 
 
             if state.must_load_initial_inputs() {
                 state
-                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &files)
+                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &[self.input.clone()])
                     .unwrap_or_else(|_| {
-                        debug!(self.flog, "Failed to load initial corpus at {:?}", &files);
                         process::abort();
                     });
                 debug!(self.flog, "We imported {} inputs from disk.", state.corpus().count());
@@ -1801,19 +1648,13 @@ impl MFuzzer {
                 .fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)
                 .expect("Oh shit");
             Ok(())
-
         };
-        let shmem_provider = UnixShMemProvider::new().expect("Failed to init shared memory");
-
-        let monitor = MultiMonitor::new(|s| debug!(self.flog, "{s}"));
-
-        let broker_port = 1337;
 
         match Launcher::builder()
-            .shmem_provider(shmem_provider)
-            .broker_port(broker_port)
+            .shmem_provider(UnixShMemProvider::new().expect("Failed to init shared memory"))
+            .broker_port(BROKER_PORT)
             .configuration(EventConfig::from_build_id())
-            .monitor(monitor)
+            .monitor(MultiMonitor::new(|s| println!("{s}")))
             .run_client(&mut run_client)
             .cores(&cores)
             .build()
@@ -1826,38 +1667,10 @@ impl MFuzzer {
     }
 
 
-    pub fn evaluate_fit_input(&self, offset: usize) {
-        let timeout = Duration::from_millis(1000);
+    pub fn evaluate_fit_input(&mut self, offset: usize) {
+        let timeout = Duration::from_millis(self.timeout);
         let input_to_evaluate = PathBuf::from(self.input_to_evaluate.clone());
-        // ----------------------------------------------------
-        // Load the U-BOOT binary
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            env::var("KERNEL").expect("KERNEL env not set"),
-            &mut elf_buffer,
-        ).unwrap();
-        // --------------------------------------------------------------------------------------------------------
-        // Setup breakpoints
-        let do_bootm_breakpoint = elf.resolve_symbol("do_bootm",0).expect("Symbol or env do_bootm not found") as GuestPhysAddr;
-        info!(self.flog, "do_bootm @ {do_bootm_breakpoint:#x}");
-        
-        let kasan_bug_report_breakpoint = elf.resolve_symbol("kasan_bug_report_breakpoint",0).expect("Symbol or env kasan_bug_report not found") as GuestPhysAddr;
-        info!(self.flog, "kasan_bug_report_breakpoint @ {kasan_bug_report_breakpoint:#x}");
 
-        let do_reset_breakpoint = elf.resolve_symbol("do_reset",0).expect("Symbol or env do_reset not found") as GuestPhysAddr;
-        info!(self.flog, "do_reset @ {do_reset_breakpoint:#x}");
-
-        let reset_cpu_breakpoint = elf.resolve_symbol("reset_cpu",0).expect("Symbol or env reset_cpu not found") as GuestPhysAddr;
-        info!(self.flog, "reset_cpu @ {reset_cpu_breakpoint:#x}");
-
-        let image_verified_breakpoint = elf.resolve_symbol("successful_image_verification_breakpoint",0).expect("Symbol or env image_verified_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "image_verified @ {image_verified_breakpoint:#x}");
-
-        let cli_loop_breakpoint = elf.resolve_symbol("cli_loop",0).expect("Symbol or env cli_loop_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "cli_loop @ {cli_loop_breakpoint:#x}");
-
-        let bootm_disable_interrupts_breakpoint = elf.resolve_symbol("bootm_disable_interrupts",0).expect("Symbol or env bootm_disable_interrupts_breakpoint not found") as GuestPhysAddr;
-        info!(self.flog, "bootm_disable_interrupts @ {bootm_disable_interrupts_breakpoint:#x}");
         // --------------------------------------------------------------------------------------------------------
         let mut emu_edges_observer = create_edges_observer();
         // Modules to be laoded in the emulator
@@ -1867,24 +1680,10 @@ impl MFuzzer {
         );
         let emu = create_emulator(emulator_modules).expect("Could not create emulator");
         let qemu = emu.qemu();
-        qemu.set_breakpoint(do_bootm_breakpoint);
-        unsafe {
-            // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-            match qemu.run() {
-                Ok(QemuExitReason::Breakpoint(addr)) => {
-                    info!(self.flog, "Breakpoint hit: {:?}", addr);
-                }
-                Err(e) => {
-                    warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                    panic!("Unexpected QEMU exit.");
-                },
-                _ => {
-                    panic!("Unknown error in QEMU run");
-                }
-            }
-        }
-        // Remove now the breakpoint to avoid hitting in the next executions
-        qemu.remove_breakpoint(do_bootm_breakpoint);
+        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["successful_image_verification_breakpoint", "do_reset", "reset_cpu", "bootm_disable_interrupts"]);
+        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+        
+        self._qemu_break_on_symbol(qemu, "do_bootm");
         // -----------------------------------------------------------------------------------------
         // Load the image in the emulator memory
         let ftbfs = File::open(self.fit_image.clone()).unwrap();
@@ -1897,15 +1696,6 @@ impl MFuzzer {
         info!(self.flog, "Loading FIT image node offsets");
         let _fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
         // -----------------------------------------------------------------------------------------
-
-        // Set the rest of the breakpoints that will catch potential crashes
-        // qemu.set_breakpoint(ret_addr);
-        qemu.set_breakpoint(kasan_bug_report_breakpoint);
-        qemu.set_breakpoint(reset_cpu_breakpoint);
-        qemu.set_breakpoint(do_reset_breakpoint);
-        qemu.set_breakpoint(image_verified_breakpoint);
-        qemu.set_breakpoint(bootm_disable_interrupts_breakpoint);
-        qemu.set_breakpoint(cli_loop_breakpoint);
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
             let qemu = emulator.qemu();
@@ -1913,45 +1703,13 @@ impl MFuzzer {
             let mut _ret_exit: ExitKind = ExitKind::Ok;
             let target = new_byte_in.target_bytes();
             let buf = target.as_slice();
-            unsafe {
-                match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (offset as u64), buf) {
-                    Err(_e) => {
-                        process::abort();
-                    },
-                    _ => {}
-                };
-                match qemu.run() {
-                    Ok(QemuExitReason::Breakpoint(_b)) => {
-                        warn!(self.flog, "Breakpoint hit: {:?}", _b); 
-                        if kasan_bug_report_breakpoint == _b {
-                            _ret_exit = ExitKind::Crash;
-                        } else if image_verified_breakpoint == _b {
-                            _ret_exit = ExitKind::Ok;
-                        } else {
-                            _ret_exit = ExitKind::Ok;
-                        }
-                    },
-                    Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                        Signal::SigInterrupt,
-                    ))) => process::abort(),
-                    Ok(QemuExitReason::Crash) => {
-                        _ret_exit = ExitKind::Ok;
-                    },
-                    Ok(QemuExitReason::SyncExit) => {
-                        _ret_exit = ExitKind::Ok;
-                    },
-                    Ok(QemuExitReason::Timeout) => {
-                        _ret_exit = ExitKind::Ok;
-                    },
-                    Err(_e) => {
-                        panic!("QEMU unexpected error: {:?}", _e);
-                    },
-                    _ => {
-                        _ret_exit = ExitKind::Ok;
-                    } 
-                }
-
-            }
+            match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (offset as u64), buf) {
+                Err(_e) => {
+                    process::abort();
+                },
+                _ => {}
+            };
+            let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
             _ret_exit
         };
         let mut feedback = feedback_or!(

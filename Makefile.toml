@@ -1,15 +1,13 @@
 [env]
-UBOOT_PATH = "../u-boot-original/u-boot"
-KERNEL = "${UBOOT_PATH}/u-boot"
+RUNNER_TIMEOUT = "500"
+UBOOT_PATH = { default_value = "../u-boot-original/u-boot" } 
+KERNEL = { default_value = "../u-boot-original/u-boot/u-boot" }
+BUILD_FLAVOUR = { source = "${BUILD_FLAVOUR}", default_value = "debug" }
 CC_COMPILER = "clang-19"
-__EVALUATE_INPUT_FILE = "${EVALUATE_INPUT_FILE}"
-__EVALUATE_FIT_OFFSET = "${EVALUATE_FIT_OFFSET}"
-__BUILD_FLAVOUR = "${BUILD_FLAVOUR}"
-__RESULTS_CORPUS = "${RESULTS_CORPUS}"
-__RESULTS_LOG_FILE = "${RESULTS_LOG_FILE}"
-
-__TIMEOUT = "${TIMEOUT}"
-
+EVALUATE_INPUT_FILE = { default_value = "" }
+EVALUATE_FIT_OFFSET = { default_value = "" }
+RESULTS_CORPUS =  { default_value = "" }
+RESULTS_LOG_FILE =  { default_value = "" }
 
 [tasks.activate_patcher_venv]
 command = "source"
@@ -74,10 +72,10 @@ args = [
 dependencies = ["build_uboot", "build_fuzzer"]
 
 [tasks.fuzz_fit]
-command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--timeout",
-  "${__TIMEOUT}",
+  "${RUNNER_TIMEOUT}",
   "--log-level",
   "debug",
   "fuzz-fit",
@@ -90,12 +88,12 @@ args = [
 ]
 
 [tasks.fuzz_uart]
-command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--log-level",
   "debug",
   "--timeout",
-  "${__TIMEOUT}",
+  "${RUNNER_TIMEOUT}",
   "fuzz-uart",
   "--input",
   "./corpus/uart",
@@ -104,60 +102,60 @@ args = [
 ]
 
 [tasks.evaluate_uart_input]
-command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--timeout",
-  "${__TIMEOUT}",
+  "${RUNNER_TIMEOUT}",
   "--log-level",
   "debug",
   "evaluate-uart",
   "--input",
-  "${__EVALUATE_INPUT_FILE}"
+  "${EVALUATE_INPUT_FILE}"
 ]
 
 [tasks.evaluate_fit_input]
-command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--timeout",
-  "${__TIMEOUT}",
+  "${RUNNER_TIMEOUT}",
   "--log-level",
   "debug",
   "evaluate-fit",
   "--input",
-  "${__EVALUATE_INPUT_FILE}",
+  "${EVALUATE_INPUT_FILE}",
   "--offset",
-  "${__EVALUATE_FIT_OFFSET}",
+  "${EVALUATE_FIT_OFFSET}",
   "--fit-image",
   "./corpus/linux_image/fit.itb"
 ]
 
 [tasks.dmp_coverage_map_fit]
-command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--timeout",
-  "${__TIMEOUT}",
+  "${RUNNER_TIMEOUT}",
   "--log-level",
   "debug",
   "dump-coverage-fit",
   "--corpus-folder",
-  "${__RESULTS_CORPUS}",
+  "${RESULTS_CORPUS}",
   "--fit-image",
   "./corpus/linux_image/fit.itb",
   "--log-file",
-  "${__RESULTS_LOG_FILE}",
+  "${RESULTS_LOG_FILE}",
 ]
 
 [tasks.dmp_coverage_map_uart]
-command = "./target/${__BUILD_FLAVOUR}/mfuzzer"
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
   "--timeout",
-  "${__TIMEOUT}",
+  "${RUNNER_TIMEOUT}",
   "--log-level",
   "debug",
   "dump-coverage-uart",
   "--corpus-folder",
-  "${__RESULTS_CORPUS}",
+  "${RESULTS_CORPUS}",
   "--log-file",
-  "${__RESULTS_LOG_FILE}",
+  "${RESULTS_LOG_FILE}",
 ]
 

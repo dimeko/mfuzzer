@@ -1,15 +1,12 @@
 use fast_rands::{Rand, RomuDuoJrRand};
-use libafl::executors::forkserver::SHM_CMPLOG_ENV_VAR;
 use libafl::observers::{ExplicitTracking};
-use libafl::stages::mutational::MultiMutationalStage;
-use libafl_bolts::staterestore::StateRestorer;
+
 use serde_json;
 use serde_hex::{SerHex,StrictPfx};
 use libafl::{Evaluator, HasMetadata};
 use shmem_providers::UnixShMemProvider;
 use shmem_providers::{ShMem};
 use slog::Logger;
-use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::fs::{self, File};
@@ -18,20 +15,20 @@ use serde::{Serialize, Deserialize};
 use std::time::Instant;
 
 use libafl::corpus::{CorpusId, InMemoryCorpus, OnDiskCorpus, Testcase};
-use libafl::events::{EventConfig, Launcher, LlmpEventManager, LlmpRestartingEventManager, NopEventManager, RestartingEventManager, SimpleEventManager};
+use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, NopEventManager, SimpleEventManager};
 use libafl::monitors::{MultiMonitor, SimpleMonitor};
 use libafl_bolts::core_affinity::Cores;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::env;
 use core::time::Duration;
-use libafl::executors::{HasObservers, ShadowExecutor};
-use libafl::mutators::{AflppRedQueen, HavocScheduledMutator, I2SRandReplace, I2SRandReplaceBinonly, tokens_mutations};
+use libafl::executors::{ShadowExecutor};
+use libafl::mutators::{HavocScheduledMutator, I2SRandReplace, I2SRandReplaceBinonly};
 
-use libafl::stages::{ColorizationStage, ConcolicTracingStage, MutationalStage, ReplayHook, ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage, TracingStage};
+use libafl::stages::{ReplayHook, ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage};
 use libafl::state::{HasExecutions, HasRand};
 
 use libafl_targets::{
-    AflppCmpLogMap, AflppCmpLogObserver, AflppCmplogTracingStage, CmpLogObserver, std_edges_map_observer
+    CmpLogObserver, std_edges_map_observer
 };
 use std::{io, process};
 use libafl::{
@@ -49,7 +46,6 @@ use libafl::{
 };
 use libafl::inputs::{ResizableMutator, ValueInput};
 
-use libafl_bolts::tuples::Handled;
 use libafl_bolts::os::unix_signals::Signal;
 use libafl_bolts::{AsSlice, generic_hash_std};
 use libafl_bolts::{
@@ -57,7 +53,7 @@ use libafl_bolts::{
     ownedref::OwnedMutSlice,
     rands::StdRand,
     shmem::{ShMemProvider, unix_shmem},
-    tuples::{tuple_list, Merge, Handle},
+    tuples::{tuple_list},
     AsSliceMut
 };
 
@@ -83,8 +79,6 @@ use libafl_targets::{EDGES_MAP_DEFAULT_SIZE, edges_map_mut_ptr};
 /// On U-BOOT FIT parser methodology, the inputs are all on the BOOTM_FIT_IMAGE_ADDR.
 /// That address then is used by U-BOOT to load the booting image (test input) on every execution
 const BOOTM_FIT_IMAGE_ADDR: u64 = 0x90000000;
-pub const AFL_DEFAULT_MAP_SIZE: usize = 65536;
-const SHMEM_ENV_VAR: &str = "__AFL_SHM_ID";
 const TEST_CASES_LOG: &'static str = "./fuzz_campaign_log.log";
 const COVERAGE_DUMP: &'static str = "./coverage_dump.cov";
 const BROKER_PORT: u16 = 1336;
@@ -194,10 +188,13 @@ where
                 Ok(mut f) => {
                     let mut output_str = String::new();
                     let mut hit_sum = 0;
+                    let mut unique_edges = 0;
                     for loc in map {
+                        if loc.hits > 0 {
+                            unique_edges = unique_edges + 1;
+                        }
                         hit_sum = hit_sum + loc.hits;
                     }
-                    output_str.push_str(format!("HITS:{:?}", hit_sum).as_str());
                     let elapsed_time: Duration = match old_corpus_meta.elapsed_time {
                         Some(_el) => {
                             _el
@@ -206,7 +203,7 @@ where
                             return Ok(());
                         }
                     };
-                    output_str.push_str(format!(" ELAPSED_TIME:{:?}\n", elapsed_time).as_str());
+                    output_str.push_str(format!("HITS:{:?} ELAPSED_TIME:{:?} UNIQUE_HITS:{:?}\n", hit_sum, elapsed_time, unique_edges).as_str());
                     match f.write(output_str.as_bytes()) {
                         Ok(_) => {},
                         Err(_e) => {
@@ -264,9 +261,6 @@ fn create_edges_observer() -> ExplicitTracking<HitcountsMapObserver<VariableMapO
     };
     return edges_observer;
 }
-
-// type MFuzzerQemuExecutor = 
-
 
 /// MFuzzer is the main fuzzer that bootstraps, configres and runs the fzz test
 pub struct MFuzzer {
@@ -616,34 +610,7 @@ impl MFuzzer {
         let cores = Cores::from_cmdline("0").unwrap();
         // ----------------------------------------------------
         self._remove_old_output();
-        let mut shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
-        
-
-        let mut concolic_shmem = shm_provider.new_shmem(DEFAULT_SIZE * 2).unwrap();
-        
-
-
-
-// let mut __shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
-        let mut __cmplog_shmem =  shm_provider.uninit_on_shmem::<AflppCmpLogMap>().unwrap();
-        // let the forkserver know the shmid
-        unsafe {
-            __cmplog_shmem.write_to_env(SHM_CMPLOG_ENV_VAR).unwrap();
-        }
-        
-
-        
-
-
-
-
-
-
-
-
-
-
-        
+        let shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
 
         // ----------------------------------------------------
         // Load the U-BOOT binary
@@ -671,9 +638,6 @@ impl MFuzzer {
                 StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
                 CmpLogModule::default(),
             );
-            let __cmpmap = unsafe { AflppCmpLogMap::from_shmem(&mut __cmplog_shmem) };
-            let __cmplog_observer = AflppCmpLogObserver::new("aflpp_redqueen_obs", __cmpmap, true);
-
             // The time observer
             let time_observer = TimeObserver::new("time");
 
@@ -745,10 +709,6 @@ impl MFuzzer {
                     _ret_exit
                 }
             };
-
-            
-
-            let concolic_observer = ConcolicObserver::new("concolic_obs", concolic_shmem.as_slice_mut());
            
             let mut corpus_dir = self.output.clone();
             corpus_dir.push("corpus");
@@ -783,148 +743,20 @@ impl MFuzzer {
             //      ByteIncMutator,
             //      ByteDecMutator,
             //      ByteNegMutator,
-            // let havoc_mutator = StdMutationalStage::new(
-            //     HavocScheduledMutator::new(havoc_mutations())
-            // );
+            let havoc_mutator = StdMutationalStage::new(
+                HavocScheduledMutator::new(havoc_mutations())
+            );
 
-            // let i2s_mutator = StdMutationalStage::new(
-            //     HavocScheduledMutator::new(tuple_list!(I2SRandReplace::new()))
-            // );  
-            // let i2s_mutator_2 = StdMutationalStage::new(
-            //     HavocScheduledMutator::new(tuple_list!(I2SRandReplaceBinonly::new()))
-            // );    
+            let i2s_mutator = StdMutationalStage::new(
+                HavocScheduledMutator::new(tuple_list!(I2SRandReplaceBinonly::new()))
+            );
 
-            // let mut shmem_provider = UnixShMemProvider::new().unwrap();
-            // let mut shmem = shmem_provider
-            //     .new_shmem(AFL_DEFAULT_MAP_SIZE)
-            //     .unwrap();
-            // unsafe {
-            //     shmem.write_to_env(SHMEM_ENV_VAR).unwrap();
-            // }
-            // let shmem_buf = shmem.as_slice_mut();
-
-            // let edges_observer_2: StdMapObserver<'_, u8, false> = { unsafe { StdMapObserver::new("edges", shmem_buf) } };
-
-            // let tracing = ShadowTracingStage::new();
+            let tracing = ShadowTracingStage::new();
             // Create an observation channel to keep track of the cmp operations
-            let cmplog_observer = CmpLogObserver::new("cmplog", true);
-            // let cmplog_observer = CmpLogObserver::new("cmplog_obs", true);
+            let cmplog_observer = CmpLogObserver::new("cmplog_obs", true);
 
             
             let calibration_feedback = MaxMapFeedback::new(&edges_observer);
-
-
-
-
-
-
-        
-        // let __cmplog_ref = __cmplog_observer.handle();
-
-        let mut _edges_observer = create_edges_observer();
-
-
-        //     // Objectives in the LibAFL universe, is the set of conditions that make an execution a crash
-            
-            
-
-            let _emulator_modules = tuple_list!(
-                StdEdgeCoverageModule::builder().map_observer(_edges_observer.as_mut()).build().expect("Could not create modules"),
-                CmpLogModule::default(),
-            );
-
-            let _emu = create_emulator(_emulator_modules).unwrap();
-
-
-            let _qemu =  _emu.qemu();
-            // let _qemu = emu.driver()
-            let _snap = _qemu.create_fast_snapshot(true);
-            let mut _harness = |_emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, _input: &BytesInput| {
-                let _qemu = _emulator.qemu();
-                // create a temp buffer with the input
-                let mut new_byte_in = _input.clone();
-                new_byte_in.extend([10].iter());
-                let input_bytes = new_byte_in.target_bytes();
-                let buf = input_bytes.as_slice();
-                // run the input
-                unsafe {
-                    match _qemu.write_mem(libafl_fuzz_input_address, buf) {
-                        Err(_e) => {
-                            process::abort();
-                        },
-                        _ => {}
-                    };
-                    let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(_qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-                    _qemu.restore_fast_snapshot(_snap);
-                    _ret_exit
-                }
-            
-            };
-            let _timeout = Duration::from_millis(self.timeout);
-            let _time_observer = TimeObserver::new("time");
-            let mut _feedback = feedback_or!(
-                MaxMapFeedback::new(&_edges_observer),
-                TimeFeedback::new(&_time_observer),
-                // TimeoutFeedback::new()
-            );
-            let mut _objective = feedback_or_fast!(CrashFeedback::new());
-            // let mut _feedback = ();
-            // let mut _objective = ();
-            
-            let _scheduler =
-                    IndexesLenTimeMinimizerScheduler::new(&_edges_observer, QueueScheduler::new());
-            let mut _shmem_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
-            let mut _fuzzer = StdFuzzer::new(_scheduler, _feedback, _objective);
-            let _monitor = MultiMonitor::new(|s| println!("{s}"));
-            
-            // let _restorer = StateRestorer::new(__cmplog_shmem);
-            // let mut _mgr = RestartingEventManager::new(LlmpEventManager::new(
-            //     llmp, hooks, configuration, save_state));
-            let mut _state = StdState::new(
-                // RNG
-                StdRand::with_seed(current_nanos()),
-                // Corpus that will be evolved, we keep it in memory for performance
-                OnDiskCorpus::new(corpus_dir.clone()).expect("No corpus dir"),
-                // Corpus in which we store solutions (crashes in this example),
-                // on disk so the user can get them after stopping the fuzzer
-                OnDiskCorpus::new(crashes_dir.clone()).expect("No crashes dir"),
-                // States of the feedbacks.
-                // The feedbacks can report the data that should persist in the State.
-                &mut (),
-                // Same for objective feedbacks
-                &mut ())
-            .unwrap();
-            let mut _executor = QemuExecutor::new(
-                _emu,
-                &mut _harness,
-                tuple_list!(_edges_observer, _time_observer), // cmpredqueelog_observer
-                &mut _fuzzer,
-                &mut _state,
-                &mut mgr,
-                _timeout,
-            ).expect("Failed to create QemuExecutor");
-            // let _executor = ShadowExecutor::new(_executor, tuple_list!(__cmplog_observer));
-
-
-
-
-
-
-
-        
-        // Setup a basic mutator with a mutational stage
-            // let havoc_mutation =
-            //     HavocScheduledMutator::new(havoc_mutations());
-            // let colorization = ColorizationStage::new(&edges_observer);
-            
-            
-            // Setup a randomic Input2State stage
-            // let rq: MultiMutationalStage<_, _, BytesInput, _, _, _> =
-            //     MultiMutationalStage::new(AflppRedQueen::with_cmplog_options(true, true));
-                
-                      
-
-            // let monitor = SimpleMonitor::new(|s| println!("{s}"));
 
             // Create a QEMU executor
             let mut executor = QemuExecutor::new(
@@ -939,31 +771,18 @@ impl MFuzzer {
             
             executor.break_on_timeout();
 
-            let concolic_obs_handle = concolic_observer.handle();
-
-            let mut sh_executor1 = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
-            // let sh_executor2 = ShadowExecutor::new(_executor, tuple_list!(concolic_observer));
-            // let _aflpp_tracing = AflppCmplogTracingStage::new(sh_executor2, __cmplog_ref);
-            // let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
-            // let concolic_tracing_stage = ;
+            let mut shadow_executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
             let mut stages = tuple_list!(
                 CalibrationStage::new(&calibration_feedback),
-                ConcolicTracingStage::new(TracingStage::new(_executor), concolic_obs_handle),
+                tracing,
                 // colorization,
-                SimpleConcolicMutationalStage::new(),
-                // _aflpp_tracing,
-                // rq,
-                // StdMutationalStage::new(havoc_mutation)
-                // StdMutationalStage::new(token_mutator)
-                // i2s_mutator,
-                // i2s_mutator_2
-                // havoc_mutator,
-                // alfrq_mutator
+                i2s_mutator,
+                havoc_mutator
             );  
 
             if state.must_load_initial_inputs() {
                 state
-                    .load_initial_inputs(&mut fuzzer, &mut sh_executor1, &mut mgr, &[self.input.clone()])
+                    .load_initial_inputs(&mut fuzzer, &mut shadow_executor, &mut mgr, &[self.input.clone()])
                     .unwrap_or_else(|_| {
                         println!("Failed to load initial corpus.");
                         process::exit(0);
@@ -971,7 +790,7 @@ impl MFuzzer {
             }
 
             fuzzer
-                .fuzz_loop(&mut stages, &mut sh_executor1, &mut state, &mut mgr)
+                .fuzz_loop(&mut stages, &mut shadow_executor, &mut state, &mut mgr)
                 .expect("Oh shit");               
             Ok(())
         };
@@ -993,99 +812,6 @@ impl MFuzzer {
             Err(err) => panic!("Failed to run launcher: {err:?}"),
         }
     }
-
-    // fn _create_aflpp_qemu_executor(&self) -> Option<impl Executor> { 
-    //     // ----------------------------------------------------
-    //     // Load the U-BOOT binary
-    //     let mut elf_buffer = Vec::new();
-    //     let elf = EasyElf::from_file(
-    //         env::var("KERNEL").expect("KERNEL env not set"),
-    //         &mut elf_buffer,
-    //     ).unwrap();
-
-    //     // Set a breakpoint to memory bugs found with KAsan
-    //     let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
-    //     info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
-    //     // ----------------------------------------------------
-    //     let mut edges_observer = create_edges_observer();
-
-    //     let emulator_modules = tuple_list!(
-    //         StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
-    //         CmpLogModule::default(),
-    //     );
-    //     let emu = create_emulator(emulator_modules).expect("Could not create emulator");
-    //     let qemu = emu.qemu();
-    //     let snap = qemu.create_fast_snapshot(true);
-    //     let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-    //         let qemu = emulator.qemu();
-    //         // create a temp buffer with the input
-    //         let mut new_byte_in = input.clone();
-    //         new_byte_in.extend([10].iter());
-    //         let input_bytes = new_byte_in.target_bytes();
-    //         let buf = input_bytes.as_slice();
-    //         // run the input
-    //         unsafe {
-    //             match qemu.write_mem(libafl_fuzz_input_address, buf) {
-    //                 Err(_e) => {
-    //                     process::abort();
-    //                 },
-    //                 _ => {}
-    //             };
-    //             let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-    //             qemu.restore_fast_snapshot(snap);
-    //             _ret_exit
-    //         }
-        
-    //     };
-    //     let timeout = Duration::from_millis(self.timeout);
-    //     let time_observer = TimeObserver::new("time");
-    //     let mut feedback = ();
-    //     let mut objective = ();
-        
-    //     let scheduler =
-    //             IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
-    //     let mut shmem_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
-    //     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-    //     let monitor = MultiMonitor::new(|s| println!("{s}"));
-    //     let (state, mut mgr) =
-    //         match SimpleRestartingEventManager::launch(monitor, &mut shmem_provider, true) {
-    //             // The restarting state will spawn the same process again as child, then restarted it each time it crashes.
-    //             Ok(res) => res,
-    //             Err(err) => match err {
-    //                 Error::ShuttingDown => {
-    //                     return None;
-    //                 }
-    //                 _ => {
-    //                     panic!("Failed to setup the restarter: {err}");
-    //                 }
-    //             },
-    //         };
-
-    //     let mut state = StdState::new(
-    //         // RNG
-    //         StdRand::with_seed(current_nanos()),
-    //         // Corpus that will be evolved, we keep it in memory for performance
-    //         InMemoryCorpus::new(),
-    //         // Corpus in which we store solutions (crashes in this example),
-    //         // on disk so the user can get them after stopping the fuzzer
-    //         InMemoryCorpus::new(),
-    //         // States of the feedbacks.
-    //         // The feedbacks can report the data that should persist in the State.
-    //         &mut feedback,
-    //         // Same for objective feedbacks
-    //         &mut objective)
-    //     .unwrap();
-    //     let mut executor = QemuExecutor::new(
-    //         emu,
-    //         &mut harness,
-    //         tuple_list!(edges_observer, time_observer), // cmpredqueelog_observer
-    //         &mut fuzzer,
-    //         &mut state,
-    //         &mut mgr,
-    //         timeout,
-    //     ).expect("Failed to create QemuExecutor");
-    //     Some(executor)
-    // }
 
     pub fn coverage_dump_uart(&mut self, corpus_dir_input: PathBuf, log_file: PathBuf) {
         info!(self.flog, "Dump U-BOOT UART coverage");

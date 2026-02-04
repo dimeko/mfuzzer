@@ -101,7 +101,7 @@ def main():
     plt.plot(times2, unique)
     plt.xlabel("Execution Time (seconds)")
     plt.ylabel("Unique Edges (HITS)")
-    plt.title("Unique Edges Over Time")
+    plt.title("Unique Edges Count Over Time")
     plt.xscale("log")
     plt.grid(True, which="both", linestyle="--", linewidth=0.5)
     plt.tight_layout()

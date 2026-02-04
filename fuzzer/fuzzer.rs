@@ -5,7 +5,6 @@ use serde_json;
 use serde_hex::{SerHex,StrictPfx};
 use libafl::{Evaluator, HasMetadata};
 use shmem_providers::UnixShMemProvider;
-use shmem_providers::{ShMem};
 use slog::Logger;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,9 +21,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::env;
 use core::time::Duration;
 use libafl::executors::{ShadowExecutor};
-use libafl::mutators::{HavocScheduledMutator, I2SRandReplace, I2SRandReplaceBinonly};
+use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
 
-use libafl::stages::{ReplayHook, ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, SimpleConcolicMutationalStage, Stage};
+use libafl::stages::{ReplayHook, ReplayRestarterMetadata, ReplayStage, ShadowTracingStage, Stage};
 use libafl::state::{HasExecutions, HasRand};
 
 use libafl_targets::{
@@ -39,7 +38,7 @@ use libafl::{
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     mutators::{havoc_mutations::havoc_mutations},
-    observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver, concolic::{serialization_format::{DEFAULT_ENV_NAME, DEFAULT_SIZE},ConcolicObserver}},
+    observers::{CanTrack, HitcountsMapObserver, TimeObserver, VariableMapObserver},
     schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
     stages::{CalibrationStage, StdMutationalStage},
     state::{HasCorpus, StdState},Error
@@ -54,7 +53,6 @@ use libafl_bolts::{
     rands::StdRand,
     shmem::{ShMemProvider, unix_shmem},
     tuples::{tuple_list},
-    AsSliceMut
 };
 
 use libafl_qemu::modules::utils::filters::{HasAddressFilterTuple, StdAddressFilter};
@@ -854,7 +852,7 @@ impl MFuzzer {
         debug!(self.slog, "Searching for input metadata in the logfile");
 
         // --------------------------------------------------------------------------------- Load inputs into fuzzer memory
-        let input_to_offsets: HashMap<u64, (usize, Option<Duration>)> = MFuzzer::find_log_input_entry(log_file.clone());
+        let input_to_offsets: HashMap<u64, Vec::<(usize, Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
         for path in paths.unwrap() {
             match path {
                 Ok(_f) => {
@@ -869,23 +867,27 @@ impl MFuzzer {
                             let mut file = File::open(&dir_entry_path).expect("No file found");
                             let mut buffer = vec![];
                             file.read_to_end(&mut buffer).expect("Buffer overflow");
-                            let input = BytesInput::new(buffer);
-                            let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(input);
+
                             let filename = dir_entry_path.to_str().unwrap();
-                            
-
                             let file_name = u64::from_str_radix(dir_entry_path.file_name().unwrap().to_str().unwrap(), 16).unwrap();
-                            let offset_elapsed_time: &(usize, Option<Duration>) = input_to_offsets.get(&file_name).unwrap();
-                            testcase.add_metadata(FitImageInputOffsetMeta {
-                                offset: offset_elapsed_time.0
-                            });
-                            testcase.add_metadata(OldCorpusMeta {
-                                elapsed_time: offset_elapsed_time.1
-                            });
+                            
+                            let offset_elapsed_time_vec: &Vec::<(usize, Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
+                            for ofe in offset_elapsed_time_vec {
 
-                            *testcase.filename_mut() = Some(filename.to_string());
-                            info!(self.flog, "Added file: {:?}", dir_entry_path);
-                            state.corpus_mut().add(testcase).unwrap();
+                                let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(BytesInput::new(buffer.clone()));
+                                
+                                testcase.add_metadata(FitImageInputOffsetMeta {
+                                    offset: ofe.0
+                                });
+                                testcase.add_metadata(OldCorpusMeta {
+                                    elapsed_time: ofe.1
+                                });
+                                
+                                *testcase.filename_mut() = Some(filename.to_string());
+                                info!(self.flog, "Added file: {:?}", dir_entry_path);
+                                state.corpus_mut().add(testcase).unwrap();
+                            }
+                            
                         }
                     }
                 },
@@ -966,11 +968,11 @@ impl MFuzzer {
     }
 
 
-    fn find_log_input_entry(log_file: PathBuf) -> HashMap<u64, (usize, Option<Duration>)> {
+    fn find_log_input_entry(log_file: PathBuf) -> HashMap<u64, Vec::<(usize, Option<Duration>)>> {
         let file = File::open(&log_file).unwrap();
         let reader = BufReader::new(file);
 
-        let mut hm = HashMap::<u64, (usize, Option<Duration>)>::new();
+        let mut hm = HashMap::<u64, Vec::<(usize, Option<Duration>)>>::new();
         for line in reader.lines() {
             match line {
                 Ok(_line) => {
@@ -982,7 +984,27 @@ impl MFuzzer {
                             continue;
                         }
                     };
-                    hm.insert(log_message.input_hash, (log_message.offset, log_message.elapsed_time));
+                    match hm.get_mut(&log_message.input_hash) {
+                        Some(mut _vec) => {
+                            let mut offset_replaced = false;
+                            // Below we replace inputs found with the same offsets in order to always
+                            // keep the ones that are nearest the end of te file
+                            for i in 1.._vec.len() {
+                                if _vec[i-1].0 == log_message.offset {
+                                    offset_replaced = true;
+                                    _vec[i-1].1 = log_message.elapsed_time;
+                                    break;
+                                }
+                            }
+
+                            if !offset_replaced {
+                                _vec.push((log_message.offset, log_message.elapsed_time));
+                            }
+                        },
+                        None => {
+                            hm.insert(log_message.input_hash, vec![(log_message.offset, log_message.elapsed_time)]);
+                        }
+                    };
                 },
                 Err(_er) => {
                     continue;
@@ -1014,8 +1036,8 @@ impl MFuzzer {
 
         let paths = fs::read_dir(&corpus_dir);
 
-        debug!(self.slog, "Searching for input metadata in the logfile");
-        let input_to_offsets: HashMap<u64, (usize, Option<Duration>)> = MFuzzer::find_log_input_entry(log_file.clone());
+        info!(self.flog, "Searching for input metadata in the logfile");
+        let input_to_offsets: HashMap<u64, Vec::<(usize, Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
         for path in paths.unwrap() {
             match path {
                 Ok(_f) => {
@@ -1030,23 +1052,25 @@ impl MFuzzer {
                             let mut file = File::open(&dir_entry_path).expect("No file found");
                             let mut buffer = vec![];
                             file.read_to_end(&mut buffer).expect("Buffer overflow");
-                            let input = BytesInput::new(buffer);
-                            let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(input);
+
                             let filename = dir_entry_path.to_str().unwrap();
-                            
-
                             let file_name = u64::from_str_radix(dir_entry_path.file_name().unwrap().to_str().unwrap(), 16).unwrap();
-                            let offset_elapsed_time: &(usize, Option<Duration>) = input_to_offsets.get(&file_name).unwrap();
-                            testcase.add_metadata(FitImageInputOffsetMeta {
-                                offset: offset_elapsed_time.0
-                            });
-                            testcase.add_metadata(OldCorpusMeta {
-                                elapsed_time: offset_elapsed_time.1
-                            });
+                            
+                            let offset_elapsed_time_vec: &Vec::<(usize, Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
+                            for ofe in offset_elapsed_time_vec {
+                                let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(BytesInput::new(buffer.clone()));
 
-                            *testcase.filename_mut() = Some(filename.to_string());
-                            info!(self.flog, "Added file: {:?}", dir_entry_path);
-                            state.corpus_mut().add(testcase).unwrap();
+                                testcase.add_metadata(FitImageInputOffsetMeta {
+                                    offset: ofe.0
+                                });
+                                testcase.add_metadata(OldCorpusMeta {
+                                    elapsed_time: ofe.1
+                                });
+                                
+                                *testcase.filename_mut() = Some(filename.to_string());
+                                info!(self.flog, "Added file: {:?}", dir_entry_path);
+                                state.corpus_mut().add(testcase).unwrap();
+                            }
                         }
                     }
                 },
@@ -1249,21 +1273,20 @@ impl MFuzzer {
                     }                            
                 };
 
-                // let ftbfs = File::open(self.fit_image.clone()).unwrap();
-                // let mut fit_image_buff: Vec<u8> = Vec::new();
-                // let mut buf_reads = BufReader::new(ftbfs);
-                // buf_reads.read_to_end(&mut fit_image_buff).unwrap();
+                let ftbfs = File::open(self.fit_image.clone()).unwrap();
+                let mut fit_image_buff: Vec<u8> = Vec::new();
+                let mut buf_reads = BufReader::new(ftbfs);
+                buf_reads.read_to_end(&mut fit_image_buff).unwrap();
                 unsafe {
                     // Overwrite Image bytes by the input bytes 
                     // fit_image_buff.splice(fit_offset..(fit_offset + buf.len()), buf.to_vec());
 
                     // Shift Image bytes to fit input without overwriting any 
-                    // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                    // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                    // match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , fit_offset.as_slice()) {
+                    fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
+                    match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , fit_image_buff.as_slice()) {
                     
                     // Write the input to the address that U-BOOT is going to load the kernel image from
-                    match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64), buf) {
+                    // match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64), buf) {
                         Err(_e) => {
                             process::abort();
                         },
@@ -1308,24 +1331,11 @@ impl MFuzzer {
             // A fuzzer with feedbacks and a corpus scheduler
             let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
 
-            // Setup an havoc mutator with a mutational stage
-            // let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
-            // let redqueen_mut = MultiMutationalStage::new(AflppRedQueen::new());
-            // let colorization = ColorizationStage::new(&edges_observer);
-            let i2s_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
-                I2SRandReplace::new()
-            )));
+            let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
 
-            let mut concolic_shmem = unix_shmem::UnixShMemProvider::new()
-                .unwrap()
-                .new_shmem(DEFAULT_SIZE * 2)
-                .unwrap();
-            // # Safety
-            // The only place we access this env from
-            unsafe {
-                concolic_shmem.write_to_env(DEFAULT_ENV_NAME).unwrap();
-            }
-            let concolic_observer = ConcolicObserver::new("concolic_obs", concolic_shmem.as_slice_mut());
+            let i2s_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
+                I2SRandReplaceBinonly::new()
+            )));
             
             let tracing = ShadowTracingStage::new();
             
@@ -1333,9 +1343,8 @@ impl MFuzzer {
             let mut stages = tuple_list!(
                 CalibrationStage::new(&calibration_feedback),
                 tracing,
-                SimpleConcolicMutationalStage::new(),
                 i2s_mutator,
-                // havoc_mutator,
+                havoc_mutator,
             );
             info!(self.flog, "Initializing monitor");
 
@@ -1352,13 +1361,9 @@ impl MFuzzer {
             .expect("Failed to create QemuExecutor");
 
 
-            executor.break_on_timeout();
             let mut executor = ShadowExecutor::new(
                 executor,
-                tuple_list!(cmplog_observer, concolic_observer));
-            // let mut executor = ShadowExecutor::new(
-            //     executor,
-            //     tuple_list!(cmplog_observer));
+                tuple_list!(cmplog_observer));
 
 
             if state.must_load_initial_inputs() {

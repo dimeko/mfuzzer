@@ -986,18 +986,17 @@ impl MFuzzer {
                     };
                     match hm.get_mut(&log_message.input_hash) {
                         Some(mut _vec) => {
-                            let mut offset_replaced = false;
+                            let mut offset_exists = false;
                             // Below we replace inputs found with the same offsets in order to always
                             // keep the ones that are nearest the end of te file
                             for i in 1.._vec.len() {
                                 if _vec[i-1].0 == log_message.offset {
-                                    offset_replaced = true;
-                                    _vec[i-1].1 = log_message.elapsed_time;
+                                    offset_exists = true;
                                     break;
                                 }
                             }
 
-                            if !offset_replaced {
+                            if !offset_exists {
                                 _vec.push((log_message.offset, log_message.elapsed_time));
                             }
                         },
@@ -1349,7 +1348,7 @@ impl MFuzzer {
             info!(self.flog, "Initializing monitor");
 
             // Create a QEMU in-process executor
-            let mut executor = QemuExecutor::new(
+            let executor = QemuExecutor::new(
                 emu,
                 &mut harness,
                 tuple_list!(edges_observer, time_observer),

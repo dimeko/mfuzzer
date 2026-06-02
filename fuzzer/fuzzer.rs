@@ -515,7 +515,7 @@ impl MFuzzer {
         let elf = EasyElf::from_file(
             env::var("KERNEL").expect("KERNEL env not set"),
             &mut elf_buffer,
-        ).unwrap();
+        ).map_err(|_| format!("KERNEL not found")).unwrap();
         // Set a breakpoint to memory bugs found with KAsan
         let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
         info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
@@ -622,9 +622,7 @@ impl MFuzzer {
         let libafl_fuzz_input_address = GuestPhysAddr::from(elf.resolve_symbol("LIBAFL_FUZZ_INPUT_INTERNAL", 0).expect("Symbol or env LIBAFL_FUZZ_INPUT_INTERNAL not found"));
         info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
         // ----------------------------------------------------
-        
 
-            
         let start_time = Instant::now();
         // Prepare the execution client
         let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {    

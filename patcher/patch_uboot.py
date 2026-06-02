@@ -19,7 +19,7 @@ FILES_TO_BUILD_WITH_KASAN = [
     "cmd/bootm.c",
     "cmd/cpu.c",
     "common/command.c",
-#    "common/console.c",
+    "common/cli_hush.c",
     "boot/bootm.c",
     "boot/image.c",
     "boot/bootflow.c",
@@ -179,7 +179,9 @@ def run():
         # prepare uboot git repo
         repo = Repo(UBOOT_DIR)
         # pull latest changes
-        #repo.git.pull()
+        # print_info("Pulling latest changes...")
+        # res = repo.git.pull()
+        # print(res)
         # discard previous changes
         repo.git.checkout(".")
         repo.git.clean("-fd")

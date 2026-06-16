@@ -113,9 +113,14 @@ static void unpoison_shadow(unsigned long address, size_t size) {
 }
 
 static void poison_mem(void *address, size_t size, size_t aligned_size) {
+  size_t aligned_local_size = (size + KASAN_SHADOW_MASK) & (~KASAN_SHADOW_MASK);
     unpoison_shadow((unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE), size);
     poison_shadow((unsigned long)address, KASAN_HEAP_HEAD_REDZONE_SIZE,
         ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC);
+
+    poison_shadow(
+        (unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_local_size),
+        KASAN_HEAP_TAIL_REDZONE_SIZE, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
     poison_shadow(
         (unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_size),
         KASAN_HEAP_TAIL_REDZONE_SIZE, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
@@ -126,7 +131,7 @@ static void unpoison_mem(void *address, size_t aligned_size) {
     unpoison_shadow((unsigned long)(
       address +
       KASAN_HEAP_HEAD_REDZONE_SIZE +
-      aligned_size), KASAN_HEAP_HEAD_REDZONE_SIZE);
+      aligned_size), KASAN_HEAP_TAIL_REDZONE_SIZE);
 }
 
 void change_kasan_redzones(int new_value){
@@ -590,14 +595,10 @@ nextchunk-> +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
 #define set_head_size(p, s)   ((p)->size = (((p)->size & PREV_INUSE) | (s)))
 
-#define set_head_size_with_redzones(p, s)   ((p)->size = (((p)->size & PREV_INUSE) | (s + KASAN_HEAP_HEAD_REDZONE_SIZE + KASAN_HEAP_TAIL_REDZONE_SIZE)))
-
 
 /* Set size/use ignoring previous bits in header */
 
 #define set_head(p, s)        ((p)->size = (s))
-
-#define set_head_with_redzones(p, s)        ((p)->size = (s + KASAN_HEAP_HEAD_REDZONE_SIZE + KASAN_HEAP_TAIL_REDZONE_SIZE))
 
 /* Set size at footer (only when chunk is not in use) */
 
@@ -1406,6 +1407,22 @@ static void malloc_extend_top(nb) INTERNAL_SIZE_T nb;
 
 */
 
+void dump_bytes(unsigned long addr, INTERNAL_SIZE_T size) {
+
+    uint8_t *p = (uint8_t *)kasan_mem_to_shadow(addr);
+
+    int line_bytes = 0;
+    printf("===== dump_bytes =====");
+    for (INTERNAL_SIZE_T i = 0; i < size; i++) {
+        if (line_bytes == 20) {
+          printf("\n");
+        }
+        printf("%02x ", p[i]);
+        line_bytes++;
+    }
+    printf("\n");
+}
+
 STATIC_IF_MCHECK
 #if __STD_C
 Void_t* mALLOc_impl(size_t bytes)
@@ -1850,7 +1867,7 @@ check_inuse_chunk(p);
     // printf("[FREE]: free chunksize(top) %d\n", chunksize(top));
     if ((unsigned long)(sz) >= (unsigned long)trim_threshold)
       malloc_trim(top_pad);
-      unpoison_free_shadow((unsigned long)chunk2mem(p), chunksize(p));
+      unpoison_shadow((unsigned long)chunk2mem(p), chunksize(p));
 
     return;
   }
@@ -1888,7 +1905,7 @@ check_inuse_chunk(p);
   set_foot(p, sz);
   if (!islr)
     frontlink(p, sz, idx, bck, fwd);
-  unpoison_free_shadow((unsigned long)chunk2mem(p), chunksize(p));
+  unpoison_shadow((unsigned long)chunk2mem(p), chunksize(p));
 
 }
 
@@ -2025,11 +2042,11 @@ printf("[Realloc HAVE_MREMAP]\n");
 #endif
 
 
-  Void_t* newest_mem = mALLOc_impl(bytes);
+  // Void_t* newest_mem = mALLOc_impl(bytes);
   
-  MALLOC_COPY(newest_mem, oldmem, chunkUserSize(oldp));
-  fREe_impl(oldmem);
-  return newest_mem;
+  // MALLOC_COPY(newest_mem, oldmem, chunkUserSize(oldp));
+  // fREe_impl(oldmem);
+  // return newest_mem;
 
   // printf("[REALLOC] check_inuse_chunk: %lx\n", oldp);
   check_inuse_chunk(oldp);
@@ -2040,6 +2057,7 @@ printf("[Realloc HAVE_MREMAP]\n");
     // printf("[REALLOC] Realloc (long)(oldsize)\n");
 
     /* Try expanding forward */
+    // printf("[REALLOC] Try expanding forward\n");
 
     next = chunk_at_offset(oldp, oldsize);
     if (next == top || !inuse(next))
@@ -2050,18 +2068,19 @@ printf("[Realloc HAVE_MREMAP]\n");
       /* Forward into top only if a remainder */
       if (next == top)
       {
+         printf("[REALLOC] Forward into top only if a remainder\n");
         // printf("[REALLOC] Forward into top only ]\n");
 
         if ((long)(nextsize + newsize) >= (long)(total_kasan_size + MINSIZE))
         {
           // printf("[REALLOC] next == top\n");
           newsize += nextsize;
-          unpoison_mem(oldp, chunkUserSize(oldp));
+          unpoison_mem(chunk2mem(oldp), chunkUserSize(oldp));
           top = chunk_at_offset(oldp, total_kasan_size);
           // printf("[REALLOC]: chunk_at_offset_with_redzones chunksize(top) %d\n", chunksize(top));
           set_head(top, (newsize - total_kasan_size) | PREV_INUSE);
           set_head_size(oldp, total_kasan_size);
-          poison_mem(oldp, bytes, nb);
+          poison_mem(chunk2mem(oldp), bytes, nb);
           // VALGRIND_RESIZEINPLACE_BLOCK(chunk2mem(oldp), 0, bytes, SIZE_SZ);
           // VALGRIND_MAKE_MEM_DEFINED(chunk2mem(oldp), bytes);
           return chunk2memAfterRedzone(oldp);
@@ -2071,11 +2090,10 @@ printf("[Realloc HAVE_MREMAP]\n");
       /* Forward into next chunk */
       else if (((long)(nextsize + newsize) >= (long)(total_kasan_size)))
       {
+        // printf("[REALLOC] Forward into next chunk\n");
         // printf("[REALLOC] nextsize + newsize) >= (long)(total_kasan_size)\n");
         unlink(next, bck, fwd);
         newsize  += nextsize;
-        unpoison_mem(oldp, chunkUserSize(oldp));
-        poison_mem(oldp, bytes, nb);
         // VALGRIND_RESIZEINPLACE_BLOCK(chunk2mem(oldp), 0, bytes, SIZE_SZ);
         // VALGRIND_MAKE_MEM_DEFINED(chunk2mem(oldp), bytes);
         goto split;
@@ -2091,6 +2109,7 @@ printf("[Realloc HAVE_MREMAP]\n");
 
     if (!prev_inuse(oldp))
     {
+      // printf("[REALLOC] Try shifting backwards.\n");
       // printf("[REALLOC] !prev_inuse(oldp)\n");
       prev = prev_chunk(oldp);
       prevsize = chunksize(prev);
@@ -2103,12 +2122,13 @@ printf("[Realloc HAVE_MREMAP]\n");
         /* into top */
         if (next == top)
         {
+          // printf("[REALLOC] Into top\n");
           // printf("[REALLOC] next == top\n");
           if ((long)(nextsize + prevsize + newsize) >= (long)(total_kasan_size + MINSIZE))
           {
             // printf("[REALLOC] nextsize + prevsize + newsize\n");
             unlink(prev, bck, fwd);
-            unpoison_mem(oldp, chunkUserSize(oldp));
+            unpoison_mem(chunk2mem(oldp), chunkUserSize(oldp));
             newp = prev;
             newsize += prevsize + nextsize;
             newmem = chunk2memAfterRedzone(newp);
@@ -2117,7 +2137,7 @@ printf("[Realloc HAVE_MREMAP]\n");
             top = chunk_at_offset(newp, total_kasan_size);
             // printf("[REALLOC]: Realloc chunk_at_offset_with_redzones chunksize(top) %d\n", chunksize(top));
 
-            set_head(top, (newsize - nb) | PREV_INUSE);
+            set_head(top, (newsize - total_kasan_size) | PREV_INUSE);
             set_head_size(newp, total_kasan_size);
             poison_mem(chunk2mem(newp), bytes, nb);
             // VALGRIND_FREELIKE_BLOCK(oldmem, SIZE_SZ);
@@ -2128,16 +2148,16 @@ printf("[Realloc HAVE_MREMAP]\n");
         /* into next chunk */
         else if (((long)(nextsize + prevsize + newsize) >= (long)(total_kasan_size)))
         {
+          // printf("[REALLOC] Into next chunk\n");
           // printf("[REALLOC] ((long)(nextsize + prevsize + newsize) >= (long)(nb))\n");
           unlink(next, bck, fwd);
           unlink(prev, bck, fwd);
-          unpoison_mem(oldp, chunkUserSize(oldp));
+
           newp = prev;
           newsize += nextsize + prevsize;
           newmem = chunk2memAfterRedzone(newp);
           // VALGRIND_MALLOCLIKE_BLOCK(newmem, bytes, SIZE_SZ, false);
           MALLOC_COPY(newmem, oldmem, chunkUserSize(oldp));
-          poison_mem(chunk2mem(newp), bytes, nb);
           goto split;
         }
       }
@@ -2145,21 +2165,20 @@ printf("[Realloc HAVE_MREMAP]\n");
       /* backward only */
       if (prev != NULL && (long)(prevsize + newsize) >= (long)total_kasan_size)
       {
+        // printf("[REALLOC] Backward only\n");
         // printf("[REALLOC] prev != NULL && (long)(prevsize + newsize) >= (long)nb\n");
         unlink(prev, bck, fwd);
-        unpoison_mem(oldp, chunkUserSize(oldp));
         newp = prev;
         newsize += prevsize;
         newmem = chunk2memAfterRedzone(newp);
         // VALGRIND_MALLOCLIKE_BLOCK(newmem, bytes, SIZE_SZ, false);
         MALLOC_COPY(newmem, oldmem, chunkUserSize(oldp));
-        poison_mem(chunk2mem(newp), bytes, nb);
         goto split;
       }
     }
 
     /* Must allocate */
-
+    // printf("[REALLOC] Must allocate\n");
     newmem = mALLOc_impl (bytes);
 
     if (newmem == NULL)  /* propagate failure */
@@ -2177,6 +2196,7 @@ printf("[Realloc HAVE_MREMAP]\n");
     }
 
     /* Otherwise copy, free, and exit */
+    // printf("[REALLOC] Otherwise copy, free, and exit\n");
     MALLOC_COPY(newmem, oldmem, chunkUserSize(oldp));
     fREe_impl(oldmem);
     return newmem;
@@ -2187,13 +2207,16 @@ printf("[Realloc HAVE_MREMAP]\n");
   }
 
  split:  /* split off extra room in old or expanded chunk */
+  // printf("[REALLOC] split off extra room in old or expanded chunk newsize: %d\n", newsize);
+          
+  unpoison_mem(chunk2mem(newp), chunkUserSize(oldp));
 
   if (newsize - total_kasan_size >= MINSIZE) /* split off remainder */
   {
     // printf("[REALLOC] Realloc chunk_at_offset_with_redzones in split: %d\n", nb);
     remainder = chunk_at_offset(newp, total_kasan_size);
     remainder_size = newsize - total_kasan_size;
-
+    // printf("[REALLOC] remainder_size: %d\n", remainder_size);
     set_head_size(newp, total_kasan_size);
     set_head(remainder, remainder_size | PREV_INUSE);
     set_inuse_bit_at_offset(remainder, remainder_size);
@@ -2206,6 +2229,11 @@ printf("[Realloc HAVE_MREMAP]\n");
     set_head_size(newp, newsize);
     set_inuse_bit_at_offset(newp, newsize);
   }
+  poison_mem(chunk2mem(newp), bytes, nb);
+
+  MALLOC_COPY(chunk2memAfterRedzone(newp), oldmem, chunkUserSize(oldp));
+
+
 
   // printf("[REALLOC] Realloc before return check_inuse_chunk\n");
   check_inuse_chunk(newp);

@@ -30,3 +30,27 @@ First crash with havoc mutation log:
 ```
 
 Crash file: `cat final-results/uart_2h_mutators:ht/crashes/40248ed57d8a8bf6`
+
+### Commands to reproduce inputs with U-Boot
+
+Patch U-Boot
+```bash
+UBOOT_PATH=../u-boot-original/u-boot/ cargo make patch_uboot_uart
+```
+
+Set the autoboot command to:
+```
+CONFIG_BOOTCOMMAND="?.��	��;;�������N�I	���s���c4�"
+```
+
+The above input, in a KASan patched U-Boot, triggers kasan_bug_report.
+
+Run U-Boot and gdb-multiarch to debug:
+```bash
+qemu-system-riscv64 -nographic -M virt -m 1024M -bios u-boot-debug/u-boot -s -S
+``` 
+
+```bash
+cd <u-boot_binary_folder>
+gdb-multiarch -f u-boot -ex "target extended-remote :1234" -ex "b autoboot_command" -ex "b kasan_bug_report" -ex "b done_word"
+```

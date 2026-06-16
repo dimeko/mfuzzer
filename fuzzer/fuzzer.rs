@@ -434,7 +434,7 @@ impl MFuzzer {
         let mut _ret_exit = ExitKind::Ok;
         let mut _breakpoint = 0;
         let mut _breakpoint_name = String::new();
-        let mut _exit_reson = String::new();
+        let mut _exit_reason = String::new();
         unsafe {
             match qemu.run() {
                 Ok(QemuExitReason::Breakpoint(_b)) => { 
@@ -448,33 +448,33 @@ impl MFuzzer {
                         _ret_exit = ExitKind::Ok;
                     }
                     _breakpoint = _b;
-                    _exit_reson = String::from("QemuExitReason::Breakpoint");
+                    _exit_reason = String::from("QemuExitReason::Breakpoint");
                 },
                 Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
                     Signal::SigInterrupt,
                 ))) => process::abort(),
                 Ok(QemuExitReason::Crash) => {
                     _ret_exit = ExitKind::Crash;
-                    _exit_reson = String::from("QemuExitReason::Crash");
+                    _exit_reason = String::from("QemuExitReason::Crash");
                 },
                 Ok(QemuExitReason::SyncExit) => {
                     _ret_exit = ExitKind::Ok;
-                    _exit_reson = String::from("QemuExitReason::SyncExit");
+                    _exit_reason = String::from("QemuExitReason::SyncExit");
                 },
                 Ok(QemuExitReason::Timeout) => {
                     _ret_exit = ExitKind::Timeout;
-                    _exit_reson = String::from("QemuExitReason::Timeout");
+                    _exit_reason = String::from("QemuExitReason::Timeout");
                 },
                 Err(_e) => {
                     _ret_exit = ExitKind::Ok;
-                    _exit_reson = String::from("QemuExitReason::Crash");
+                    _exit_reason = String::from("QemuExitReason::Crash");
                 },
                 _ => {
                     _ret_exit = ExitKind::Ok;
-                    _exit_reson = String::from("UNKNOWN");
+                    _exit_reason = String::from("UNKNOWN");
                 } 
             }       
-            return (_ret_exit, _exit_reson, _breakpoint, _breakpoint_name)
+            return (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name)
         }
     }
 
@@ -529,8 +529,8 @@ impl MFuzzer {
         let emu = create_emulator(emulator_modules).expect("Could not create emulator");
         let qemu = emu.qemu();
         
-        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu"]);
-        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
+        // self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu"]);
+        // self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
         self._qemu_break_on_symbol(qemu, "cli_loop");
         let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
             let qemu = emulator.qemu();
@@ -541,14 +541,17 @@ impl MFuzzer {
             new_byte_in.extend([13].iter());
             let input_bytes = new_byte_in.target_bytes();
             let buf = input_bytes.as_slice();
+            info!(self.flog, "{}", format!("Writing {:?}", buf ).as_str());
             match qemu.write_mem(libafl_fuzz_input_address, buf) {
                 Err(_e) => {
                     process::abort();
                 },
                 _ => {}
             };
-                        
-            let (ret, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+
+            
+            let (ret, exit_reason, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+            info!(self.flog, "Exit reason @ {exit_reason}");
             ret
         };
 
@@ -684,7 +687,7 @@ impl MFuzzer {
                 //            return (int)_r;
                 //        }
                 //
-                new_byte_in.extend([10].iter());
+                new_byte_in.extend([13].iter());
                 let input_bytes = new_byte_in.target_bytes();
                 let buf = input_bytes.as_slice();
                 // run the input

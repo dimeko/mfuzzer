@@ -18,3 +18,4 @@ dump_coverage_dir
 coverage.png
 results-with-return-10-ascii/
 test-bdinfo
+results-crashes-wont-woork

@@ -466,7 +466,7 @@ impl MFuzzer {
                     _exit_reason = String::from("QemuExitReason::Timeout");
                 },
                 Err(_e) => {
-                    _ret_exit = ExitKind::Ok;
+                    _ret_exit = ExitKind::Crash;
                     _exit_reason = String::from("QemuExitReason::Crash");
                 },
                 _ => {

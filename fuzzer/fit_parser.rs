@@ -5,8 +5,8 @@ pub struct FitImage {
 }
 
 impl FitImage {
-    pub fn new(bytes: Vec<u8>) -> Result<Self, FdtError> {
-        let  fdt = match Fdt::from_bytes(&bytes) {
+    pub fn new(bytes: &[u8]) -> Result<Self, FdtError> {
+        let  fdt = match Fdt::from_bytes(bytes) {
         Ok(_fdt) => {
             _fdt
         },

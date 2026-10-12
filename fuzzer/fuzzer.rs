@@ -260,6 +260,20 @@ fn create_edges_observer() -> ExplicitTracking<HitcountsMapObserver<VariableMapO
     return edges_observer;
 }
 
+/// Insert `input` into the FIT image at `offset`, shifting the rest of the image forward,
+/// and write it to the address that U-BOOT loads the FIT image from.
+/// Only the bytes from `offset` onwards are written, since the untouched prefix of the
+/// original image is already in guest memory (it is loaded before the snapshot is taken).
+fn inject_fit_input(qemu: Qemu, fit_image: &[u8], offset: usize, input: &[u8]) {
+    let offset = offset.min(fit_image.len());
+    let mut tail = Vec::with_capacity(input.len() + fit_image.len() - offset);
+    tail.extend_from_slice(input);
+    tail.extend_from_slice(&fit_image[offset..]);
+    if qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + offset as u64, &tail).is_err() {
+        process::abort();
+    }
+}
+
 /// MFuzzer is the main fuzzer that bootstraps, configres and runs the fzz test
 pub struct MFuzzer {
     slog: Logger,
@@ -1105,7 +1119,7 @@ impl MFuzzer {
 
         info!(self.flog, "Loading FIT image to emulator");
         qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
-        let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
+        let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
 
         let snap = qemu.create_fast_snapshot(true);
         let mut harness =
@@ -1133,26 +1147,8 @@ impl MFuzzer {
             };
 
             debug!(self.flog, "Input buf: {:?} at offset {:?}", String::from_utf8_lossy(buf), fit_offset);
-            // let ftbfs = File::open(self.fit_image.clone()).unwrap();
-            // let mut fit_image_buff: Vec<u8> = Vec::new();
-            // let mut buf_reads = BufReader::new(ftbfs);
-            // buf_reads.read_to_end(&mut fit_image_buff).unwrap();
+            inject_fit_input(qemu, &fit_image_buff, fit_offset, buf);
             unsafe {
-                // Overwrite Image bytes by the input bytes     
-                // fit_image_buff.splice(fit_offset..(fit_offset + buf.len()), buf.to_vec());
-
-                // Shift Image bytes to fit input without overwriting any 
-                // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                // fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                // match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , fit_offset.as_slice()) {
-                
-                // Write the input to the address that U-BOOT is going to load the kernel image from
-                match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64), buf) {
-                    Err(_e) => {
-                        process::abort();
-                    },
-                    _ => {}
-                };
                 let (_ret_exit, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                 qemu.restore_fast_snapshot(snap);
                 _ret_exit
@@ -1241,7 +1237,7 @@ impl MFuzzer {
             buf_reads.read_to_end(&mut fit_image_buff).unwrap();
 
             qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
-            let fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
+            let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
             // -----------------------------------------------------------------------------------------
 
             let snap = qemu.create_fast_snapshot(true);
@@ -1273,25 +1269,8 @@ impl MFuzzer {
                     }                            
                 };
 
-                let ftbfs = File::open(self.fit_image.clone()).unwrap();
-                let mut fit_image_buff: Vec<u8> = Vec::new();
-                let mut buf_reads = BufReader::new(ftbfs);
-                buf_reads.read_to_end(&mut fit_image_buff).unwrap();
+                inject_fit_input(qemu, &fit_image_buff, fit_offset, buf);
                 unsafe {
-                    // Overwrite Image bytes by the input bytes 
-                    // fit_image_buff.splice(fit_offset..(fit_offset + buf.len()), buf.to_vec());
-
-                    // Shift Image bytes to fit input without overwriting any 
-                    fit_image_buff.splice(fit_offset..fit_offset, buf.to_vec());
-                    match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR , fit_image_buff.as_slice()) {
-                    
-                    // Write the input to the address that U-BOOT is going to load the kernel image from
-                    // match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (fit_offset as u64), buf) {
-                        Err(_e) => {
-                            process::abort();
-                        },
-                        _ => {}
-                    };
                     let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                     
                     qemu.restore_fast_snapshot(snap);
@@ -1425,7 +1404,7 @@ impl MFuzzer {
         info!(self.flog, "Loading FIT image to emulator");
         qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
         info!(self.flog, "Loading FIT image node offsets");
-        let _fit_image: FitImage = FitImage::new(fit_image_buff).unwrap();
+        let _fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
         // -----------------------------------------------------------------------------------------
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
@@ -1434,12 +1413,7 @@ impl MFuzzer {
             let mut _ret_exit: ExitKind = ExitKind::Ok;
             let target = new_byte_in.target_bytes();
             let buf = target.as_slice();
-            match qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + (offset as u64), buf) {
-                Err(_e) => {
-                    process::abort();
-                },
-                _ => {}
-            };
+            inject_fit_input(qemu, &fit_image_buff, offset, buf);
             let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
             _ret_exit
         };

@@ -27,7 +27,7 @@ default = [
 clap = { version = "4.5.18", features = ["derive"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
-libafl = { path = "../LibAFL/crates/libafl", features = ["concolic_mutation"]}
+libafl = { path = "../LibAFL/crates/libafl" }
 libafl_bolts = { path = "../LibAFL/crates/libafl_bolts", features = ["xxh3"]}
 libafl_targets = { path = "../LibAFL/crates/libafl_targets" , features = [
     "sancov_pcguard_hitcounts",
@@ -42,7 +42,7 @@ libafl_qemu = { path = "../LibAFL/crates/libafl_qemu", features = [
 ], default-features = false }
 shmem_providers ={ path = "../LibAFL/crates/shmem_providers" }
 fast_rands = { path = "../LibAFL/crates/fast_rands" }
-fdt-parser = { path = "../../dev/fdt-parser/fdt-parser"}
+fdt = { path = "../../dev/fdt"}
 serde_anymap = { version = "0.15.4", features = ["serdeany_autoreg"] }
 cargo-make = "0.37.24"
 serde = "1.0.219" 
@@ -61,5 +61,5 @@ lockable = "0.2.0"
 libafl_qemu_build = { path = "../LibAFL/crates/libafl_qemu/libafl_qemu_build" }
 cc = { version = "1.1.22", features = ["parallel"] }
 cmake = "0.1.51"
-symcc_libafl = { path = "../LibAFL/crates/libafl_concolic/symcc_libafl" }
+# symcc_libafl = { path = "../LibAFL/crates/libafl_concolic/symcc_libafl" }
 which = "6.0.3"

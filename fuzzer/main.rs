@@ -11,6 +11,7 @@ use std::{fs::OpenOptions, path::{Path, PathBuf}};
 
 mod fuzzer;
 mod fit_parser;
+mod mutator;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,7 +36,7 @@ struct Cli {
     log_level: LoggingLevels,
 
     /// Fuzzer's timeout
-    #[arg(short, long, default_value_t = 500)]
+    #[arg(short, long, default_value_t = 50)]
     timeout: u64
 }
 
@@ -105,7 +106,11 @@ struct EvaluateFIT {
 
     /// FIT image offset to set input to
     #[arg(short, long, required=true)]
-    offset: usize
+    offset: usize,
+
+    /// FIT image input length to set input to
+    #[arg(short, long, required=true)]
+    length: usize
 }
 
 #[derive(Args)]
@@ -208,7 +213,7 @@ pub fn main() {
                 _args.fit_image.clone(),
                 cli.timeout.clone()
             );
-            mfuzzer.evaluate_fit_input(_args.offset.clone());
+            mfuzzer.evaluate_fit_input(_args.offset.clone(), _args.length.clone());
         },
         Commands::DumpCoverageFIT(_args) => {
             let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_fit(

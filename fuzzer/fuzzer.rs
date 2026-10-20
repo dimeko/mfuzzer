@@ -84,86 +84,84 @@ const BROKER_PORT: u16 = 1336;
 
 use libafl_targets::{MAX_EDGES_FOUND};
 
-use crate::fit_parser::FitImage;
+use crate::fit_parser::{FitImage, OffsetType};
 use crate::mutator::RandBytesMutator;
 
+/// The FIT image field that a testcase was executed at
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 struct FitImageInputOffsetMeta {
-    offset: usize,
-    length: usize
+    offset_type: OffsetType,
 }
 libafl_bolts::impl_serdeany!(FitImageInputOffsetMeta);
 
-/// The FIT image offset of the last execution. It is kept on the state (not on a testcase)
+/// The FIT image field of the last execution. It is kept on the state (not on a testcase)
 /// so that [`FitOffsetFeedback`] can attach it to the testcase that gets created out of that execution
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 struct LastFitOffsetMeta {
-    offset: usize,
-    length: usize
+    offset_type: OffsetType,
 }
 libafl_bolts::impl_serdeany!(LastFitOffsetMeta);
 
-/// The FIT image offset that the [`RandBytesMutator`] requested for the input it just generated.
+/// The FIT image field that the [`RandBytesMutator`] requested for the input it just generated.
 /// The harness takes it out of the state, so it only applies to the very next execution
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 struct RequestedFitOffsetMeta {
-    offset: usize,
-    length: usize
+    offset_type: OffsetType,
 }
 libafl_bolts::impl_serdeany!(RequestedFitOffsetMeta);
 
-/// Select a random (offset, length) pair of the FIT image. The pairs are parsed once, when the
+/// Select a random field of the FIT image. The fields are parsed once, when the
 /// FIT image is loaded, so no parsing happens here
-fn select_fit_offset_and_len<S>(state: &mut S, fit_image: &FitImage) -> (usize, usize)
+fn select_fit_offset_and_len<S>(state: &mut S, fit_image: &FitImage) -> OffsetType
 where
     S: HasRand,
 {
-    *state.rand_mut().choose(fit_image.get_offs()).expect("FIT image has no nodes")
+    *state.rand_mut().choose(fit_image.get_offs()).expect("FIT image has no fields")
 }
 
-/// Used by the [`RandBytesMutator`] before every mutation: select a random (offset, length) pair,
-/// request the offset for the next execution and return the length of the input to generate
+/// Used by the [`RandBytesMutator`] before every mutation: select a random field,
+/// request it for the next execution and return the length of the input to generate
 // fn request_fit_offset_and_len<S>(state: &mut S, fit_image: &FitImage) -> usize
 // where
 //     S: HasRand + HasMetadata,
 // {
-//     let fit_offset_n_len = select_fit_offset_and_len(state, fit_image);
-//     state.add_metadata(RequestedFitOffsetMeta { offset: fit_offset_n_len.0, length: fit_offset_n_len.1 });
-//     fit_offset_n_len.1
+//     let offset_type = select_fit_offset_and_len(state, fit_image);
+//     state.add_metadata(RequestedFitOffsetMeta { offset_type });
+//     offset_type.length
 // }
 
-/// The FIT image offset to insert the input of the current execution at. That is:
-/// 1. the offset requested by the [`RandBytesMutator`] that generated the input, or
-/// 2. the offset of the testcase currently being processed (calibration, and mutation of a testcase
+/// The FIT image field to insert the input of the current execution at. That is:
+/// 1. the field requested by the [`RandBytesMutator`] that generated the input, or
+/// 2. the field of the testcase currently being processed (calibration, and mutation of a testcase
 ///    by the other mutational stages), or
-/// 3. a random offset for inputs that are not related to any testcase (e.g. initial inputs).
+/// 3. a random field for inputs that are not related to any testcase (e.g. initial inputs).
 ///
-/// The offset is kept in [`LastFitOffsetMeta`], for [`FitOffsetFeedback`] to attach it to the new testcase
-// fn fit_offset_for_execution<S>(state: &mut S, fit_image: &FitImage, input_len: usize) -> (usize, usize)
+/// The field is kept in [`LastFitOffsetMeta`], for [`FitOffsetFeedback`] to attach it to the new testcase
+// fn fit_offset_for_execution<S>(state: &mut S, fit_image: &FitImage) -> OffsetType
 // where
 //     S: HasCurrentTestcase<BytesInput> + HasRand + HasMetadata,
 // {
-//     let offset_n_length = state
+//     let offset_type = state
 //         .remove_metadata::<RequestedFitOffsetMeta>()
-//         .map(|requested| requested.offset)
+//         .map(|requested| requested.offset_type)
 //         .or_else(|| current_testcase_fit_offset(state))
 //         .unwrap_or_else(|| select_fit_offset_and_len(state, fit_image));
-//     state.add_metadata(LastFitOffsetMeta { offset: offset_n_length, length: input_len });
-//     offset_n_length
+//     state.add_metadata(LastFitOffsetMeta { offset_type });
+//     offset_type
 // }
 
-/// The FIT image offset that was recorded for the testcase currently being processed (e.g. replayed)
-fn current_testcase_fit_offset<S>(state: &S) -> Option<(usize, usize)>
+/// The FIT image field that was recorded for the testcase currently being processed (e.g. replayed)
+fn current_testcase_fit_offset<S>(state: &S) -> Option<OffsetType>
 where
     S: HasCurrentTestcase<BytesInput>,
 {
     state
         .current_testcase()
         .ok()
-        .and_then(|tc| tc.metadata_map().get::<FitImageInputOffsetMeta>().map(|m| (m.offset, m.length)))
+        .and_then(|tc| tc.metadata_map().get::<FitImageInputOffsetMeta>().map(|m| m.offset_type))
 }
 
-/// A feedback that never makes an input interesting by itself. It only attaches the FIT image offset
+/// A feedback that never makes an input interesting by itself. It only attaches the FIT image field
 /// that an input was executed at to the testcase, when the input is added to the corpus or the solutions
 #[derive(Debug)]
 struct FitOffsetFeedback;
@@ -183,7 +181,7 @@ where
 {
     fn append_metadata(&mut self, state: &mut S, _manager: &mut EM, _observers: &OT, testcase: &mut Testcase<I>) -> Result<(), Error> {
         if let Some(last) = state.metadata_map().get::<LastFitOffsetMeta>() {
-            testcase.add_metadata(FitImageInputOffsetMeta { offset: last.offset, length: last.offset });
+            testcase.add_metadata(FitImageInputOffsetMeta { offset_type: last.offset_type });
         }
         Ok(())
     }
@@ -219,8 +217,8 @@ pub fn dump_covered_lines() -> Vec<SrcLocStruct> {
 
 #[derive(Serialize, Deserialize)]
 struct LogMessage {
-    offset: usize,
-    used_input_length: usize,
+    /// The FIT image field the input was written to (None when fuzzing the UART)
+    offset_type: Option<OffsetType>,
     exit_reason: Option<String>,
     #[serde(with = "SerHex::<StrictPfx>")]
     breakpoint: u64,
@@ -236,8 +234,7 @@ struct LogMessage {
 impl LogMessage {
     fn default() -> Self {
         Self {
-            offset: 0,
-            used_input_length: 0,
+            offset_type: None,
             exit_reason: None,
             breakpoint: 0,
             breakpoint_name: None,
@@ -363,17 +360,16 @@ fn create_edges_observer() -> ExplicitTracking<HitcountsMapObserver<VariableMapO
     return edges_observer;
 }
 
-/// Overwrite the FIT image field at `fit_offset_n_len` (offset, length) with `input`, in the memory
-/// that U-BOOT loads the FIT image from. At most `length` bytes are written, so the input never
-/// spills over the next fields. A shorter input only overwrites the beginning of the field and the
-/// rest keeps its original bytes (the original image is restored from the snapshot on every execution)
-fn inject_fit_input(qemu: Qemu, _: &[u8], fit_offset_n_len: (usize, usize), input: &[u8]) {
-    let (offset, length) = fit_offset_n_len;
-    let bytes = &input[..input.len().min(length)];
+/// Overwrite the FIT image field `offset_type` with `input`, in the memory that U-BOOT loads the
+/// FIT image from. At most `offset_type.length` bytes are written, so the input never spills over
+/// the next fields. A shorter input only overwrites the beginning of the field and the rest keeps
+/// its original bytes (the original image is restored from the snapshot on every execution)
+fn inject_fit_input(qemu: Qemu, _: &[u8], offset_type: &OffsetType, input: &[u8]) {
+    let bytes = &input[..input.len().min(offset_type.length)];
     if bytes.is_empty() {
         return;
     }
-    if qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + offset as GuestAddr, bytes).is_err() {
+    if qemu.write_mem(BOOTM_FIT_IMAGE_ADDR + offset_type.offset as GuestAddr, bytes).is_err() {
         process::abort();
     }
 }
@@ -971,7 +967,7 @@ impl MFuzzer {
         debug!(self.slog, "Searching for input metadata in the logfile");
 
         // --------------------------------------------------------------------------------- Load inputs into fuzzer memory
-        let input_to_offsets: HashMap<u64, Vec::<((usize, usize), Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
+        let input_to_offsets: HashMap<u64, Vec::<(Option<OffsetType>, Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
         for path in paths.unwrap() {
             match path {
                 Ok(_f) => {
@@ -990,15 +986,15 @@ impl MFuzzer {
                             let filename = dir_entry_path.to_str().unwrap();
                             let file_name = u64::from_str_radix(dir_entry_path.file_name().unwrap().to_str().unwrap(), 16).unwrap();
                             
-                            let offset_elapsed_time_vec: &Vec::<((usize, usize), Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
+                            let offset_elapsed_time_vec: &Vec::<(Option<OffsetType>, Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
                             for ofe in offset_elapsed_time_vec {
 
                                 let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(BytesInput::new(buffer.clone()));
                                 
-                                testcase.add_metadata(FitImageInputOffsetMeta {
-                                    offset: ofe.0.0,
-                                    length: ofe.0.1
-                                });
+                                // Inputs of FIT campaigns have the field they were executed at (UART ones do not)
+                                if let Some(offset_type) = ofe.0 {
+                                    testcase.add_metadata(FitImageInputOffsetMeta { offset_type });
+                                }
                                 testcase.add_metadata(OldCorpusMeta {
                                     elapsed_time: ofe.1
                                 });
@@ -1030,7 +1026,7 @@ impl MFuzzer {
 
         let qemu = emu.qemu();
 
-        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu"]);
+        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, vec!["libafl_exit_ok", "do_reset", "reset_cpu", "bootm_load_os"]);
         self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, vec!["kasan_bug_report_breakpoint"]);
         self._qemu_break_on_symbol(qemu, "cli_loop");
 
@@ -1088,11 +1084,11 @@ impl MFuzzer {
     }
 
 
-    fn find_log_input_entry(log_file: PathBuf) -> HashMap<u64, Vec::<((usize, usize), Option<Duration>)>> {
+    fn find_log_input_entry(log_file: PathBuf) -> HashMap<u64, Vec::<(Option<OffsetType>, Option<Duration>)>> {
         let file = File::open(&log_file).unwrap();
         let reader = BufReader::new(file);
 
-        let mut hm = HashMap::<u64, Vec::<((usize, usize), Option<Duration>)>>::new();
+        let mut hm = HashMap::<u64, Vec::<(Option<OffsetType>, Option<Duration>)>>::new();
         for line in reader.lines() {
             match line {
                 Ok(_line) => {
@@ -1106,22 +1102,15 @@ impl MFuzzer {
                     };
                     match hm.get_mut(&log_message.input_hash) {
                         Some(mut _vec) => {
-                            let mut offset_exists = false;
-                            // Below we replace inputs found with the same offsets in order to always
-                            // keep the ones that are nearest the end of te file
-                            for i in 1.._vec.len() {
-                                if _vec[i-1].0.0 == log_message.offset {
-                                    offset_exists = true;
-                                    break;
-                                }
-                            }
+                            // Keep only the first (earliest) execution of an input at each FIT field
+                            let offset_exists = _vec.iter().any(|(offset_type, _)| *offset_type == log_message.offset_type);
 
                             if !offset_exists {
-                                _vec.push(((log_message.offset, log_message.used_input_length), log_message.elapsed_time));
+                                _vec.push((log_message.offset_type, log_message.elapsed_time));
                             }
                         },
                         None => {
-                            hm.insert(log_message.input_hash, vec![((log_message.offset, log_message.used_input_length), log_message.elapsed_time)]);
+                            hm.insert(log_message.input_hash, vec![(log_message.offset_type, log_message.elapsed_time)]);
                         }
                     };
                 },
@@ -1156,7 +1145,7 @@ impl MFuzzer {
         let paths = fs::read_dir(&corpus_dir);
 
         info!(self.flog, "Searching for input metadata in the logfile");
-        let input_to_offsets: HashMap<u64, Vec::<((usize, usize), Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
+        let input_to_offsets: HashMap<u64, Vec::<(Option<OffsetType>, Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
         for path in paths.unwrap() {
             match path {
                 Ok(_f) => {
@@ -1175,14 +1164,14 @@ impl MFuzzer {
                             let filename = dir_entry_path.to_str().unwrap();
                             let file_name = u64::from_str_radix(dir_entry_path.file_name().unwrap().to_str().unwrap(), 16).unwrap();
                             
-                            let offset_elapsed_time_vec: &Vec::<((usize, usize), Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
+                            let offset_elapsed_time_vec: &Vec::<(Option<OffsetType>, Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
                             for ofe in offset_elapsed_time_vec {
                                 let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(BytesInput::new(buffer.clone()));
 
-                                testcase.add_metadata(FitImageInputOffsetMeta {
-                                    offset: ofe.0.0,
-                                    length: ofe.0.1
-                                });
+                                // Inputs of FIT campaigns have the field they were executed at (UART ones do not)
+                                if let Some(offset_type) = ofe.0 {
+                                    testcase.add_metadata(FitImageInputOffsetMeta { offset_type });
+                                }
                                 testcase.add_metadata(OldCorpusMeta {
                                     elapsed_time: ofe.1
                                 });
@@ -1243,7 +1232,7 @@ impl MFuzzer {
             });
 
             debug!(self.flog, "Input buf: {:?} at offset {:?}", String::from_utf8_lossy(buf), fit_offset);
-            inject_fit_input(qemu, &fit_image_buff, fit_offset, buf);
+            inject_fit_input(qemu, &fit_image_buff, &fit_offset, buf);
             unsafe {
                 let (_ret_exit, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                 qemu.restore_fast_snapshot(snap);
@@ -1351,11 +1340,12 @@ impl MFuzzer {
                 let buf = target.as_slice();
 
                 let mut log_message: LogMessage = LogMessage::default();
-                let fit_offset_n_len = select_fit_offset_and_len(state, &fit_image);// fit_offset_for_execution(state, &fit_image, buf.len());
-                log_message.offset = fit_offset_n_len.0;
-                log_message.used_input_length = fit_offset_n_len.1;
+                let offset_type = select_fit_offset_and_len(state, &fit_image);// fit_offset_for_execution(state, &fit_image);
+                // For FitOffsetFeedback to attach the field to the testcase, if the input becomes one
+                state.add_metadata(LastFitOffsetMeta { offset_type });
+                log_message.offset_type = Some(offset_type);
 
-                inject_fit_input(qemu, &fit_image_buff, fit_offset_n_len, buf);
+                inject_fit_input(qemu, &fit_image_buff, &offset_type, buf);
                 unsafe {
                     let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                     
@@ -1421,7 +1411,7 @@ impl MFuzzer {
             info!(self.flog, "Initializing monitor");
 
             // Create a QEMU in-process executor
-            let executor = QemuExecutor::new(
+            let mut executor = QemuExecutor::new(
                 emu,
                 &mut harness,
                 tuple_list!(edges_observer, time_observer),
@@ -1431,12 +1421,12 @@ impl MFuzzer {
                 timeout,
             )
             .expect("Failed to create QemuExecutor");
-
-
+        
+            executor.break_on_timeout();
             let mut executor = ShadowExecutor::new(
                 executor,
-                tuple_list!(cmplog_observer));
-
+            tuple_list!(cmplog_observer));
+            
 
             if state.must_load_initial_inputs() {
                 state
@@ -1497,7 +1487,15 @@ impl MFuzzer {
         info!(self.flog, "Loading FIT image to emulator");
         qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
         info!(self.flog, "Loading FIT image node offsets");
-        let _fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
+        let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
+        // The field to write the input to. Its kind comes from the parsed FIT image
+        let offset_type = match fit_image.get_offs().iter().find(|field| field.offset == offset) {
+            Some(field) => OffsetType { length: legnth, ..*field },
+            None => {
+                error!(self.flog, "Offset {:#x} is not a field of the FIT image. Fields: {:x?}", offset, fit_image.get_offs());
+                return;
+            }
+        };
         // -----------------------------------------------------------------------------------------
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
@@ -1506,7 +1504,7 @@ impl MFuzzer {
             let mut _ret_exit: ExitKind = ExitKind::Ok;
             let target = new_byte_in.target_bytes();
             let buf = target.as_slice();
-            inject_fit_input(qemu, &fit_image_buff, (offset, legnth), buf);
+            inject_fit_input(qemu, &fit_image_buff, &offset_type, buf);
             let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
             _ret_exit
         };

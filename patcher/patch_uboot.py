@@ -25,6 +25,8 @@ FILES_TO_BUILD_WITH_KASAN = [
     "boot/bootflow.c",
     "boot/boot_fit.c",
     "boot/image-fit.c",
+    "boot/image-sig.c",
+    "boot/image-fit-sig.c"
 ]
 
 def replace_file_line(filepath: str, search_text: str, replace_text: str):

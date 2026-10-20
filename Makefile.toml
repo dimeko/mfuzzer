@@ -1,5 +1,5 @@
 [env]
-RUNNER_TIMEOUT = "50"
+RUNNER_TIMEOUT = "200"
 UBOOT_PATH = { default_value = "../u-boot-original/u-boot" } 
 KERNEL = { default_value = "../u-boot-original/u-boot/u-boot" }
 BUILD_FLAVOUR = { source = "${BUILD_FLAVOUR}", default_value = "debug" }

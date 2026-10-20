@@ -65,8 +65,30 @@ extern char __kasan_shadow_memory_end;
 
 #define KASAN_SHADOW_GRANULE_SIZE (1UL << KASAN_SHADOW_SHIFT)
 #define KASAN_SHADOW_MASK (KASAN_SHADOW_GRANULE_SIZE - 1)
-int KASAN_HEAP_HEAD_REDZONE_SIZE = 0x0;
-int KASAN_HEAP_TAIL_REDZONE_SIZE = 0x0;
+
+/*
+ * Heap redzones. They are fixed at compile time because the chunk <-> user pointer
+ * conversion (chunk2memAfterRedzone / mem2chunkFromTheStart) depends on them, so a
+ * chunk allocated with one value can not be freed with another.
+ *
+ * Layout of an allocated chunk p (S = chunksize(p)):
+ *
+ *   p                p+16           p+16+H               p+16+H+bytes       p+S
+ *   | prev_size,size | head redzone | user memory (bytes) | tail redzone ... |
+ *   |<--------- 0xfa (head) ------->|<----- 0x00 -------->|<---- 0xfb ----->|
+ *
+ * The first word of the head redzone holds the requested size (see
+ * kasan_poison_allocated_chunk). The tail redzone is at least TAIL - SIZE_SZ bytes,
+ * because dlmalloc lets a chunk use the prev_size word of the next chunk.
+ * Both must be multiples of MALLOC_ALIGNMENT so that the user pointer and the chunk
+ * sizes stay aligned (checked below with _Static_assert).
+ */
+#ifndef KASAN_HEAP_HEAD_REDZONE_SIZE
+#define KASAN_HEAP_HEAD_REDZONE_SIZE 32
+#endif
+#ifndef KASAN_HEAP_TAIL_REDZONE_SIZE
+#define KASAN_HEAP_TAIL_REDZONE_SIZE 32
+#endif
 
 #define ASAN_SHADOW_UNPOISONED_MAGIC 0x00
 #define ASAN_SHADOW_RESERVED_MAGIC 0xff
@@ -91,19 +113,15 @@ static void poison_shadow(unsigned long address, size_t size, uint8_t value) {
     unsigned long shadow_start, shadow_end;
     size_t shadow_length = 0;
 
+    if (size == 0)
+        return;
+
     shadow_start = kasan_mem_to_shadow(address);
     shadow_end = kasan_mem_to_shadow(address + size - 1) + 1;
     shadow_length = shadow_end - shadow_start;
 
     // printf("--- setting mem: %lx %d %d\n", (void *)shadow_start, value, shadow_length);
     memset((void *)shadow_start, value, shadow_length);
-}
-
-static void poison_free_shadow(unsigned long address, size_t aligned_size) {
-  // OR ASAN_SHADOW_UNPOISONED_MAGIC
-  poison_shadow((unsigned long)(address), KASAN_HEAP_HEAD_REDZONE_SIZE,  ASAN_SHADOW_UNPOISONED_MAGIC);
-  poison_shadow((unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE), aligned_size,  ASAN_SHADOW_UNPOISONED_MAGIC);
-  poison_shadow((unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_size), KASAN_HEAP_TAIL_REDZONE_SIZE,  ASAN_SHADOW_UNPOISONED_MAGIC);
 }
 
 static void unpoison_shadow(unsigned long address, size_t size) {
@@ -119,41 +137,6 @@ static void unpoison_shadow(unsigned long address, size_t size) {
     }
 }
 
-static void poison_mem(void *address, size_t size, size_t aligned_size) {
-  size_t aligned_local_size = (size + KASAN_SHADOW_MASK) & (~KASAN_SHADOW_MASK);
-    unpoison_shadow((unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE), size);
-    poison_shadow((unsigned long)address, KASAN_HEAP_HEAD_REDZONE_SIZE,
-        ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC);
-
-    poison_shadow(
-        (unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_local_size),
-        KASAN_HEAP_TAIL_REDZONE_SIZE, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
-    poison_shadow(
-        (unsigned long)(address + KASAN_HEAP_HEAD_REDZONE_SIZE + aligned_size),
-        KASAN_HEAP_TAIL_REDZONE_SIZE, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
-}
-
-static void unpoison_mem(void *address, size_t aligned_size) {
-    unpoison_shadow((unsigned long)(address), KASAN_HEAP_HEAD_REDZONE_SIZE);
-    unpoison_shadow((unsigned long)(
-      address +
-      KASAN_HEAP_HEAD_REDZONE_SIZE), KASAN_HEAP_TAIL_REDZONE_SIZE + aligned_size);
-}
-
-void change_kasan_redzones(int new_value){
-  printf("===============================\n");
-  printf("====Changing REDZONES length===\n");
-  printf("===============================\n");
-    KASAN_HEAP_HEAD_REDZONE_SIZE = new_value;
-    KASAN_HEAP_TAIL_REDZONE_SIZE = new_value;
-}
-
-
-int* get_kasan_redzones(void) {
-  int kasan_redzones [] = {KASAN_HEAP_HEAD_REDZONE_SIZE, KASAN_HEAP_TAIL_REDZONE_SIZE};
-  printf("kasan_redzones\n");
-  return kasan_redzones;
-}
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // --------------------------------------------------------------------------------------------------------------------------------------------
@@ -609,6 +592,47 @@ nextchunk-> +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /* Set size at footer (only when chunk is not in use) */
 
 #define set_foot(p, s)   (((mchunkptr)((char*)(p) + (s)))->prev_size = (s))
+
+/*
+  KASan heap chunk (un)poisoning
+*/
+
+_Static_assert(KASAN_HEAP_HEAD_REDZONE_SIZE % MALLOC_ALIGNMENT == 0,
+               "KASan head redzone must keep the user pointer MALLOC_ALIGNMENT aligned");
+_Static_assert(KASAN_HEAP_TAIL_REDZONE_SIZE % MALLOC_ALIGNMENT == 0,
+               "KASan tail redzone must keep chunk sizes MALLOC_ALIGNMENT aligned");
+_Static_assert(KASAN_HEAP_HEAD_REDZONE_SIZE >= SIZE_SZ,
+               "KASan head redzone must fit the requested size word");
+_Static_assert(KASAN_HEAP_TAIL_REDZONE_SIZE > SIZE_SZ,
+               "KASan tail redzone must be larger than the prev_size word of the next chunk");
+
+/* Requested size of an allocated chunk, kept in the first word of its head redzone */
+#define kasan_chunk_requested_size(p) (*(size_t *)chunk2mem(p))
+
+/*
+ * Describe the whole allocated chunk p in the shadow memory. Must be called after the
+ * final size of p has been set (set_head/set_head_size), since the tail redzone runs
+ * until the end of the chunk.
+ */
+static void kasan_poison_allocated_chunk(mchunkptr p, size_t bytes)
+{
+  unsigned long chunk_start = (unsigned long)p;
+  unsigned long chunk_end = chunk_start + chunksize(p);
+  unsigned long user_start = (unsigned long)chunk2memAfterRedzone(p);
+  unsigned long user_end = user_start + ((bytes + KASAN_SHADOW_MASK) & ~KASAN_SHADOW_MASK);
+
+  kasan_chunk_requested_size(p) = bytes;
+
+  poison_shadow(chunk_start, user_start - chunk_start, ASAN_SHADOW_HEAP_HEAD_REDZONE_MAGIC);
+  unpoison_shadow(user_start, bytes);
+  poison_shadow(user_end, chunk_end - user_end, ASAN_SHADOW_HEAP_TAIL_REDZONE_MAGIC);
+}
+
+/* Reset the shadow of a chunk that is being freed (header and redzones included) */
+static void kasan_unpoison_freed_chunk(mchunkptr p, INTERNAL_SIZE_T size)
+{
+  poison_shadow((unsigned long)p, size, ASAN_SHADOW_UNPOISONED_MAGIC);
+}
 
 /*
    Bins
@@ -1546,9 +1570,8 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
       // VALGRIND_MALLOCLIKE_BLOCK(chunk2mem(victim), bytes, SIZE_SZ, false);
       // printf("------------------------------------ Before allocating1: %lx\n", victim);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      poison_mem(chunk2mem(victim), bytes, nb);
+      kasan_poison_allocated_chunk(victim, bytes);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
       // printf("[MALLOC] mem1: %lx\n", chunk2memAfterRedzone(victim));
@@ -1590,9 +1613,8 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
 
         // printf("------------------------------------ Before allocating2: %lx\n", victim);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      poison_mem(chunk2mem(victim), bytes, nb);
+      kasan_poison_allocated_chunk(victim, bytes);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
         // printf("[MALLOC] mem2: %lx\n", chunk2memAfterRedzone(victim));
@@ -1626,9 +1648,8 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
       // VALGRIND_MALLOCLIKE_BLOCK(chunk2mem(victim), bytes, SIZE_SZ, false);
     //  printf("------------------------------------ Before allocating3: %lx\n", victim);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      poison_mem(chunk2mem(victim), bytes, nb);
+      kasan_poison_allocated_chunk(victim, bytes);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
       // printf("[MALLOC] mem3: %lx\n", chunk2memAfterRedzone(victim));
@@ -1645,9 +1666,8 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
       // VALGRIND_MALLOCLIKE_BLOCK(chunk2mem(victim), bytes, SIZE_SZ, false);
       // printf("------------------------------------ Before allocating4: %lx\n", victim);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      poison_mem(chunk2mem(victim), bytes, nb);
+      kasan_poison_allocated_chunk(victim, bytes);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
       // printf("[MALLOC] mem4: %lx\n", chunk2memAfterRedzone(victim));
@@ -1712,9 +1732,8 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
 	    // VALGRIND_MALLOCLIKE_BLOCK(chunk2mem(victim), bytes, SIZE_SZ, false);
       // printf("------------------------------------ Before allocating5: %lx\n", victim);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      poison_mem(chunk2mem(victim), bytes, nb);
+      kasan_poison_allocated_chunk(victim, bytes);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
       // printf("[MALLOC] mem5: %lx\n", chunk2memAfterRedzone(victim));
@@ -1729,9 +1748,8 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
 	    // VALGRIND_MALLOCLIKE_BLOCK(chunk2mem(victim), bytes, SIZE_SZ, false);
       // printf("------------------------------------ Before allocating6: %lx\n", victim);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-      poison_mem(chunk2mem(victim), bytes, nb);
+      kasan_poison_allocated_chunk(victim, bytes);
       // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
       // printf("[MALLOC] mem6: %lx\n", chunk2memAfterRedzone(victim));
@@ -1833,10 +1851,9 @@ Void_t* mALLOc_impl(bytes) size_t bytes;
 
 // printf("------------------------------------ Before allocating: %lx\n", victim);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
-unpoison_mem(chunk2mem(victim), nb);
 // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
-  poison_mem(chunk2mem(victim), bytes, nb);
+  kasan_poison_allocated_chunk(victim, bytes);
   // dump_bytes((unsigned long)chunk2mem(victim), (INTERNAL_SIZE_T)(total_kasan_size / 8));
 
   // printf("[MALLOC] mem7: %lx\n", chunk2memAfterRedzone(victim));
@@ -1911,6 +1928,8 @@ check_inuse_chunk(p);
 
 // kasan_check_memory((unsigned long)mem, chunkUserSize(p), false, (unsigned long)__builtin_return_address(0));
   sz = hd & ~PREV_INUSE;
+  /* Only this chunk changes state, the neighbours it may merge with are already free */
+  kasan_unpoison_freed_chunk(p, sz);
   next = chunk_at_offset(p, sz);
   nextsz = chunksize(next);
   // VALGRIND_FREELIKE_BLOCK(mem, SIZE_SZ);
@@ -1932,9 +1951,6 @@ check_inuse_chunk(p);
     // printf("[FREE]: free chunksize(top) %d\n", chunksize(top));
     if ((unsigned long)(sz) >= (unsigned long)trim_threshold)
       malloc_trim(top_pad);
-      // printf("------------------------------------ Before freeing: %lx\n", p);
-      poison_free_shadow((unsigned long)chunk2mem(p), chunkUserSize(p));
-      // printf("------------------------------------ After freeing: %lx\n", p);
 
     return;
   }
@@ -1972,11 +1988,6 @@ check_inuse_chunk(p);
   set_foot(p, sz);
   if (!islr)
     frontlink(p, sz, idx, bck, fwd);
-    // printf("------------------------------------ Before freeing: %lx\n", p);
-  poison_free_shadow((unsigned long)chunk2mem(p), chunkUserSize(p));
-      // printf("------------------------------------ After freeing: %lx\n", p);
-
-
 }
 
 
@@ -2145,12 +2156,11 @@ printf("[Realloc HAVE_MREMAP]\n");
         {
           // printf("[REALLOC] next == top\n");
           newsize += nextsize;
-          unpoison_mem(chunk2mem(oldp), chunkUserSize(oldp));
           top = chunk_at_offset(oldp, total_kasan_size);
           // printf("[REALLOC]: chunk_at_offset_with_redzones chunksize(top) %d\n", chunksize(top));
           set_head(top, (newsize - total_kasan_size) | PREV_INUSE);
           set_head_size(oldp, total_kasan_size);
-          poison_mem(chunk2mem(oldp), bytes, nb);
+          kasan_poison_allocated_chunk(oldp, bytes);
           // VALGRIND_RESIZEINPLACE_BLOCK(chunk2mem(oldp), 0, bytes, SIZE_SZ);
           // VALGRIND_MAKE_MEM_DEFINED(chunk2mem(oldp), bytes);
           return chunk2memAfterRedzone(oldp);
@@ -2198,7 +2208,6 @@ printf("[Realloc HAVE_MREMAP]\n");
           {
             // printf("[REALLOC] nextsize + prevsize + newsize\n");
             unlink(prev, bck, fwd);
-            unpoison_mem(chunk2mem(oldp), chunkUserSize(oldp));
             newp = prev;
             newsize += prevsize + nextsize;
             newmem = chunk2memAfterRedzone(newp);
@@ -2209,7 +2218,7 @@ printf("[Realloc HAVE_MREMAP]\n");
 
             set_head(top, (newsize - total_kasan_size) | PREV_INUSE);
             set_head_size(newp, total_kasan_size);
-            poison_mem(chunk2mem(newp), bytes, nb);
+            kasan_poison_allocated_chunk(newp, bytes);
             // VALGRIND_FREELIKE_BLOCK(oldmem, SIZE_SZ);
             return newmem;
           }
@@ -2279,7 +2288,6 @@ printf("[Realloc HAVE_MREMAP]\n");
  split:  /* split off extra room in old or expanded chunk */
   // printf("[REALLOC] split off extra room in old or expanded chunk newsize: %d\n", newsize);
           
-  unpoison_mem(chunk2mem(newp), chunkUserSize(oldp));
 
   if (newsize - total_kasan_size >= MINSIZE) /* split off remainder */
   {
@@ -2299,9 +2307,12 @@ printf("[Realloc HAVE_MREMAP]\n");
     set_head_size(newp, newsize);
     set_inuse_bit_at_offset(newp, newsize);
   }
-  poison_mem(chunk2mem(newp), bytes, nb);
-
-  MALLOC_COPY(chunk2memAfterRedzone(newp), oldmem, chunkUserSize(oldp));
+  /*
+   * No copy here: the paths that move the data (newp != oldp) copy it before jumping to
+   * split, and that copy may overwrite the header of oldp, so chunkUserSize(oldp) is not
+   * valid anymore at this point.
+   */
+  kasan_poison_allocated_chunk(newp, bytes);
 
 
 
@@ -2459,11 +2470,13 @@ Void_t* mEMALIGn_impl(alignment, bytes) size_t alignment; size_t bytes;
     p = newp;
     // VALGRIND_MALLOCLIKE_BLOCK(chunk2mem(p), bytes, SIZE_SZ, false);
 
-    assert (newsize >= nb && (((unsigned long)(chunk2memAfterRedzone(p))) % alignment) == 0);
+    assert (newsize >= nb + KASAN_HEAP_HEAD_REDZONE_SIZE + KASAN_HEAP_TAIL_REDZONE_SIZE &&
+            (((unsigned long)(chunk2memAfterRedzone(p))) % alignment) == 0);
   }
 
-  /* Also give back spare room at the end */
+  /* Also give back spare room at the end, keeping the room for the redzones */
 
+  nb += KASAN_HEAP_HEAD_REDZONE_SIZE + KASAN_HEAP_TAIL_REDZONE_SIZE;
   remainder_size = chunksize(p) - nb;
 
   if (remainder_size >= (long)MINSIZE)
@@ -2477,7 +2490,9 @@ Void_t* mEMALIGn_impl(alignment, bytes) size_t alignment; size_t bytes;
     free_no_kasan(chunk2mem(remainder), 0);
   }
 
-  printf("[MEMALIGN] Memalign before return check_inuse_chunk\n");
+  /* The chunk was moved and/or shrunk after mALLOc poisoned it */
+  kasan_poison_allocated_chunk(p, bytes);
+
   check_inuse_chunk(p);
   return chunk2memAfterRedzone(p);
 
@@ -2792,12 +2807,13 @@ size_t malloc_usable_size(mem) Void_t* mem;
     return 0;
   else
   {
-    p = mem2chunk(mem);
+    p = mem2chunkFromTheStart(mem);
     if(!chunk_is_mmapped(p))
     {
       if (!inuse(p)) return 0;
       check_inuse_chunk(p);
-      return chunksize(p) - SIZE_SZ;
+      /* Anything past the requested size is tail redzone */
+      return kasan_chunk_requested_size(p);
     }
     return chunksize(p) - 2*SIZE_SZ;
   }

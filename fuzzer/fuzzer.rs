@@ -329,10 +329,12 @@ where
 {
 
     let uboot_path = env::var("KERNEL").expect("KERNEL env not set");
+    // U-Boot only uses the first 1GB, the KASan shadow (128MB) lives right after it and QEMU puts
+    // its DTB at the end of RAM, so it needs more than 1GB + 128MB + 2MB (KASAN_* in patcher/patch_uboot.py)
     let qemu_config = QemuConfig::builder()
         .machine("virt")
         .monitor(config::Monitor::Null)
-        .raw_options(format!("-m 1024M -bios {}", uboot_path))
+        .raw_options(format!("-m 1280M -bios {}", uboot_path))
         .no_graphic(true)
         .snapshot(true)
         .drives([config::Drive::builder()

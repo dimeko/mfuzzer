@@ -59,9 +59,11 @@ static inline void MALLOC_COPY(void *dest, const void *src, size_t sz) { memcpy(
 // --------------------------------------------------------------------------------------------------------------------------------------------
 // --------------------------------------------------------------------------------------------------------------------------------------------
 
+#include <kasan_layout.h>
+
 #define KASAN_SHADOW_SHIFT 3
-extern char __kasan_shadow_memory_start;
-extern char __kasan_shadow_memory_end;
+_Static_assert(KASAN_SHADOW_SHIFT == KASAN_SHADOW_SCALE_SHIFT,
+               "KASan shadow scale does not match include/kasan_layout.h");
 
 #define KASAN_SHADOW_GRANULE_SIZE (1UL << KASAN_SHADOW_SHIFT)
 #define KASAN_SHADOW_MASK (KASAN_SHADOW_GRANULE_SIZE - 1)
@@ -101,12 +103,16 @@ extern char __kasan_shadow_memory_end;
 
 #define DEBUG
 
+/*
+ * The offset is a constant (same as -asan-mapping-offset of the instrumented files), so the
+ * mapping is valid from the first instruction and does not depend on gd
+ */
 unsigned long kasan_mem_to_shadow(unsigned long addr) {
-    return (addr >> KASAN_SHADOW_SHIFT) + gd->kasan_shadow_offset;
+    return (addr >> KASAN_SHADOW_SHIFT) + KASAN_SHADOW_OFFSET;
 }
 
 unsigned long kasan_shadow_to_mem(unsigned long shadow_addr) {
-    return (shadow_addr - gd->kasan_shadow_offset) << KASAN_SHADOW_SHIFT;
+    return (shadow_addr - KASAN_SHADOW_OFFSET) << KASAN_SHADOW_SHIFT;
 }
 
 static void poison_shadow(unsigned long address, size_t size, uint8_t value) {
@@ -787,11 +793,7 @@ void mem_malloc_init(ulong start, ulong size)
         printf("mem_malloc_brk: %lx\n", mem_malloc_brk);
 
 
-    gd->kasan_shadow_start = (unsigned long )&__kasan_shadow_memory_start;
-    gd->kasan_shadow_end = (unsigned long )&__kasan_shadow_memory_end;
-    gd->kasan_shadow_offset = (unsigned long)0x70a00000;
-
-  initialize_kasan(gd->kasan_shadow_start, gd->kasan_shadow_end, gd->kasan_shadow_offset );
+  initialize_kasan(KASAN_SHADOW_START, KASAN_SHADOW_END, KASAN_SHADOW_OFFSET);
 
 
     printf("mem_malloc_start: %lx\n", mem_malloc_start);
@@ -3054,10 +3056,13 @@ static void noinline kasan_bug_report_breakpoint(void) {
 }
 
 static inline int kasan_check_memory(unsigned long addr, size_t size, uint8_t write, unsigned long pc) {
-    int buggy_shadow_address;
+    unsigned long buggy_shadow_address;
     if (size == 0) return 1;
 
-    if (addr < gd->malloc_base) return 1; // dimeko: Ithere was check (addr > TARGET_DRAM_END). Maybe put it back.
+    /* Only the RAM that U-Boot uses has shadow (MMIO, the shadow itself, QEMU's DTB do not) */
+    if (addr < KASAN_COVERED_START || addr >= KASAN_COVERED_END ||
+        size > KASAN_COVERED_END - addr)
+        return 1;
 
     buggy_shadow_address = get_poisoned_shadow_address(addr, size);
     

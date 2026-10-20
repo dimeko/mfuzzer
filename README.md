@@ -47,7 +47,7 @@ The above input, in a KASan patched U-Boot, triggers kasan_bug_report.
 
 Run U-Boot and gdb-multiarch to debug:
 ```bash
-qemu-system-riscv64 -nographic -M virt -m 1024M -bios u-boot-debug/u-boot -s -S
+qemu-system-riscv64 -nographic -M virt -m 1280M -bios u-boot-debug/u-boot -s -S
 ``` 
 
 ```bash

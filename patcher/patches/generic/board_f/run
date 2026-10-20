@@ -5,8 +5,9 @@ if [ -z "$UBOOT_DIR" ]; then
     exit 1
 fi
 
-FILE=common/board_f.c
-FULL_FILE_PATH="${UBOOT_DIR}/${FILE}"
+# Do not skip relocation
+# FILE=common/board_f.c
+# FULL_FILE_PATH="${UBOOT_DIR}/${FILE}"
 
-cd "$(dirname "${BASH_SOURCE}")"
-spatch --in-place --sp-file patch.cocci $FULL_FILE_PATH
+# cd "$(dirname "${BASH_SOURCE}")"
+# spatch --in-place --sp-file patch.cocci $FULL_FILE_PATH

@@ -35,12 +35,27 @@ void malloc_stats();
 
 DECLARE_GLOBAL_DATA_PTR;
 
+/*
+ * Unchecked memcpy/memmove/memset/strcpy. memcpy/memmove/memset/strcpy are the KASan checked
+ * versions (end of this file), the allocator and the KASan runtime use these ones, since they
+ * legitimately touch redzones, chunk headers and the shadow memory.
+ */
+#if !CONFIG_IS_ENABLED(USE_ARCH_MEMCPY) || !CONFIG_IS_ENABLED(USE_ARCH_MEMMOVE) || \
+    !CONFIG_IS_ENABLED(USE_ARCH_MEMSET)
+#error "KASan needs the arch memcpy/memmove/memset (weak memcpy, real code in __memcpy)"
+#endif
+void *__memcpy(void *dest, const void *src, size_t count);
+void *__memmove(void *dest, const void *src, size_t count);
+void *__memset(void *s, int c, size_t count);
+char *__strcpy(char *dest, const char *src);
+
+#undef MALLOC_COPY
+#undef MALLOC_ZERO
+static inline void MALLOC_ZERO(void *p, size_t sz) { __memset(p, 0, sz); }
+static inline void MALLOC_COPY(void *dest, const void *src, size_t sz) { __memcpy(dest, src, sz); }
+
 #ifdef MCHECK_HEAP_PROTECTION
  #define STATIC_IF_MCHECK static
- #undef MALLOC_COPY
- #undef MALLOC_ZERO
-static inline void MALLOC_ZERO(void *p, size_t sz) { memset(p, 0, sz); }
-static inline void MALLOC_COPY(void *dest, const void *src, size_t sz) { memcpy(dest, src, sz); }
 #else
  #define STATIC_IF_MCHECK
  #define mALLOc_impl mALLOc
@@ -127,7 +142,7 @@ static void poison_shadow(unsigned long address, size_t size, uint8_t value) {
     shadow_length = shadow_end - shadow_start;
 
     // printf("--- setting mem: %lx %d %d\n", (void *)shadow_start, value, shadow_length);
-    memset((void *)shadow_start, value, shadow_length);
+    __memset((void *)shadow_start, value, shadow_length);
 }
 
 static void unpoison_shadow(unsigned long address, size_t size) {
@@ -752,7 +767,7 @@ void *sbrk(ptrdiff_t increment)
 	 * we set MORECORE_CLEARS to 1
 	 */
 	if (increment < 0)
-		memset((void *)new, 0, -increment);
+		__memset((void *)new, 0, -increment);
 
 	mem_malloc_brk = new;
 
@@ -779,7 +794,7 @@ void initialize_kasan(unsigned long kasan_start, unsigned long kasan_end,  unsig
   printf("[kasan_off ]: %lx\n", kasan_offset);
   // Mark shadow memory region not accessible by the sanitized code.
 
-  memset((void *)kasan_start, ASAN_SHADOW_UNPOISONED_MAGIC, kasan_end - kasan_start);
+  __memset((void *)kasan_start, ASAN_SHADOW_UNPOISONED_MAGIC, kasan_end - kasan_start);
 
 }
 
@@ -811,7 +826,7 @@ printf("malloc_init!!!!!!!!!!!!!!!!!!!!!!\n");
 	debug("using memory %#lx-%#lx for malloc()\n", mem_malloc_start,
 	      mem_malloc_end);
 #if CONFIG_IS_ENABLED(SYS_MALLOC_CLEAR_ON_INIT)
-	memset((void *)mem_malloc_start, 0x0, size);
+	__memset((void *)mem_malloc_start, 0x0, size);
 #endif
 }
 
@@ -3055,9 +3070,16 @@ static void noinline kasan_bug_report_breakpoint(void) {
     return;
 }
 
+/*
+ * Set while a report is printed, printf and friends use the checked memcpy/memset too, so a
+ * report must not trigger another one. In .data since memcpy/memset are checked before relocation
+ * too, when .bss is not usable yet.
+ */
+static int kasan_reporting __attribute__((section(".data")));
+
 static inline int kasan_check_memory(unsigned long addr, size_t size, uint8_t write, unsigned long pc) {
     unsigned long buggy_shadow_address;
-    if (size == 0) return 1;
+    if (size == 0 || kasan_reporting) return 1;
 
     /* Only the RAM that U-Boot uses has shadow (MMIO, the shadow itself, QEMU's DTB do not) */
     if (addr < KASAN_COVERED_START || addr >= KASAN_COVERED_END ||
@@ -3068,8 +3090,10 @@ static inline int kasan_check_memory(unsigned long addr, size_t size, uint8_t wr
     
     if (buggy_shadow_address == 0) return 1;
 
+    kasan_reporting = 1;
     kasan_bug_report(addr, size, buggy_shadow_address, write, pc);
     kasan_bug_report_breakpoint();
+    kasan_reporting = 0;
     return 0;
 }
 
@@ -3083,6 +3107,52 @@ void __asan_storeN_noabort(unsigned int addr, size_t size) {
   kasan_check_memory(addr, size, /*is_write*/ true, (unsigned long)__builtin_return_address(0));
 }
 // -------------------------------------------------- end of implementation of instrumentation functions --------------------------------------------------
+
+// -------------------------------------------------- checked memcpy/memmove/memset/strcpy --------------------------------------------------
+/*
+ * Same idea as mm/kasan/shadow.c in Linux. The real implementations are __memcpy, __memmove and
+ * __memset (arch/riscv/lib/mem*.S, where memcpy/memmove/memset are only weak aliases) and __strcpy
+ * (lib/string.c, renamed by patches/generic/string). These strong definitions replace the weak
+ * aliases, so every caller is checked, instrumented or not. Clang also turns the memory
+ * intrinsics of the instrumented files (struct copies, initializers) into calls to these.
+ * The ranges are checked before the access, so the report comes before the memory is corrupted.
+ */
+void *memcpy(void *dest, const void *src, size_t count)
+{
+    unsigned long ip = (unsigned long)__builtin_return_address(0);
+
+    kasan_check_memory((unsigned long)src, count, /*is_write*/ false, ip);
+    kasan_check_memory((unsigned long)dest, count, /*is_write*/ true, ip);
+    return __memcpy(dest, src, count);
+}
+
+void *memmove(void *dest, const void *src, size_t count)
+{
+    unsigned long ip = (unsigned long)__builtin_return_address(0);
+
+    kasan_check_memory((unsigned long)src, count, /*is_write*/ false, ip);
+    kasan_check_memory((unsigned long)dest, count, /*is_write*/ true, ip);
+    return __memmove(dest, src, count);
+}
+
+void *memset(void *s, int c, size_t count)
+{
+    kasan_check_memory((unsigned long)s, count, /*is_write*/ true,
+                       (unsigned long)__builtin_return_address(0));
+    return __memset(s, c, count);
+}
+
+char *strcpy(char *dest, const char *src)
+{
+    unsigned long ip = (unsigned long)__builtin_return_address(0);
+    /* strlen itself is not checked, an unterminated src is reported by the src check below */
+    size_t count = strlen(src) + 1;
+
+    kasan_check_memory((unsigned long)src, count, /*is_write*/ false, ip);
+    kasan_check_memory((unsigned long)dest, count, /*is_write*/ true, ip);
+    return __strcpy(dest, src);
+}
+// -------------------------------------------------- end of checked memcpy/memmove/memset/strcpy --------------------------------------------------
 
 
 struct kasan_global_info {

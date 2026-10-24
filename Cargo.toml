@@ -28,7 +28,8 @@ clap = { version = "4.5.18", features = ["derive", "env"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
 libafl = { path = "../LibAFL/crates/libafl" }
-libafl_bolts = { path = "../LibAFL/crates/libafl_bolts", features = ["xxh3"]}
+# stable_anymap: metadata is keyed by type name (not TypeId), so .metadata files can be read by other builds
+libafl_bolts = { path = "../LibAFL/crates/libafl_bolts", features = ["xxh3", "stable_anymap"]}
 libafl_targets = { path = "../LibAFL/crates/libafl_targets" , features = [
     "sancov_pcguard_hitcounts",
     "sancov_cmplog",

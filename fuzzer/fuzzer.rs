@@ -12,13 +12,15 @@ use std::path::{Path, PathBuf};
 use std::fs::{self, File};
 use slog::{warn};
 use serde::{Serialize, Deserialize};
+use serde::de::DeserializeOwned;
+use std::any::type_name;
 use std::time::Instant;
 
 use libafl::corpus::{CorpusId, HasCurrentCorpusId, InMemoryCorpus, OnDiskCorpus, Testcase};
 use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, NopEventManager, SimpleEventManager};
 use libafl::monitors::{MultiMonitor, SimpleMonitor};
 use libafl_bolts::core_affinity::Cores;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use core::time::Duration;
 use libafl::executors::{ShadowExecutor};
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
@@ -43,10 +45,10 @@ use libafl::{
     stages::{CalibrationStage, StdMutationalStage},
     state::{HasCorpus, StdState},Error
 };
-use libafl::inputs::{ResizableMutator, ValueInput};
+use libafl::inputs::ResizableMutator;
 
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::{Named, ToSlice, generic_hash_std};
+use libafl_bolts::{Named, ToSlice};
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
@@ -77,7 +79,6 @@ use libafl_targets::{EDGES_MAP_DEFAULT_SIZE, edges_map_mut_ptr};
 /// On U-BOOT FIT parser methodology, the inputs are all on the BOOTM_FIT_IMAGE_ADDR.
 /// That address then is used by U-BOOT to load the booting image (test input) on every execution
 const BOOTM_FIT_IMAGE_ADDR: GuestAddr = 0x90000000;
-const TEST_CASES_LOG: &'static str = "./fuzz_campaign_log.log";
 const COVERAGE_DUMP: &'static str = "./coverage_dump.cov";
 const BROKER_PORT: u16 = 1336;
 
@@ -195,11 +196,72 @@ where
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-struct OldCorpusMeta {
-    elapsed_time: Option<Duration>,
+/// The breakpoint that ended an execution
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct BreakpointHit {
+    #[serde(with = "SerHex::<StrictPfx>")]
+    address: u64,
+    /// The symbol, when the address is one of the exit ok or crash breakpoints
+    name: Option<String>,
 }
-libafl_bolts::impl_serdeany!(OldCorpusMeta);
+
+/// How an execution ended and when, relative to the start of the campaign
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ExecutionInfo {
+    exit_reason: String,
+    breakpoint: Option<BreakpointHit>,
+    elapsed_time: Duration,
+}
+
+/// The [`ExecutionInfo`] of the execution that a testcase was created from
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct ExecutionInfoMeta {
+    info: ExecutionInfo,
+}
+libafl_bolts::impl_serdeany!(ExecutionInfoMeta);
+
+/// The [`ExecutionInfo`] of the last execution. It is kept on the state (not on a testcase)
+/// so that [`ExecutionInfoFeedback`] can attach it to the testcase that gets created out of that execution
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct LastExecutionMeta {
+    info: ExecutionInfo,
+}
+libafl_bolts::impl_serdeany!(LastExecutionMeta);
+
+/// A feedback that never makes an input interesting by itself. It only attaches how the execution of an input
+/// ended (exit reason, breakpoint hit, elapsed time) to the testcase, when the input is added to the corpus or the solutions
+#[derive(Debug)]
+struct ExecutionInfoFeedback;
+
+impl Named for ExecutionInfoFeedback {
+    fn name(&self) -> &Cow<'static, str> {
+        static NAME: Cow<'static, str> = Cow::Borrowed("ExecutionInfoFeedback");
+        &NAME
+    }
+}
+
+impl<S> StateInitializer<S> for ExecutionInfoFeedback {}
+
+impl<EM, I, OT, S> Feedback<EM, I, OT, S> for ExecutionInfoFeedback
+where
+    S: HasMetadata,
+{
+    fn append_metadata(&mut self, state: &mut S, _manager: &mut EM, _observers: &OT, testcase: &mut Testcase<I>) -> Result<(), Error> {
+        if let Some(last) = state.metadata_map().get::<LastExecutionMeta>() {
+            testcase.add_metadata(ExecutionInfoMeta { info: last.info.clone() });
+        }
+        Ok(())
+    }
+}
+
+/// One entry of the metadata file that the corpus stores next to every testcase (`.<input>[_<n>].metadata`).
+/// The entries are keyed by type name (`stable_anymap`), only the ones of type `T` are deserialized,
+/// so files that contain types of older fuzzer versions can still be read
+fn stored_metadata<T: DeserializeOwned>(metadata_file: &serde_json::Value) -> Option<T> {
+    let entry = metadata_file.get("metadata")?.get("map")?.get(type_name::<T>())?.get(1)?;
+    // From a reference: SerHex (breakpoint address) can only deserialize borrowed strings
+    T::deserialize(entry).ok()
+}
 
 #[derive(Debug, Clone)]
 pub struct SrcLocStruct {
@@ -221,37 +283,6 @@ pub fn dump_covered_lines() -> Vec<SrcLocStruct> {
         }
     }
     res
-}
-
-#[derive(Serialize, Deserialize)]
-struct LogMessage {
-    /// The FIT image field the input was written to (None when fuzzing the UART)
-    offset_info: Option<OffsetInfo>,
-    exit_reason: Option<String>,
-    #[serde(with = "SerHex::<StrictPfx>")]
-    breakpoint: u64,
-    breakpoint_name: Option<String>,
-    #[serde(with = "SerHex::<StrictPfx>")]
-    pc: u64,
-    result: ExitKind,
-    elapsed_time: Option<Duration>,
-    #[serde(with = "SerHex::<StrictPfx>")]
-    input_hash: u64,
-}
-
-impl LogMessage {
-    fn default() -> Self {
-        Self {
-            offset_info: None,
-            exit_reason: None,
-            breakpoint: 0,
-            breakpoint_name: None,
-            pc: 0,
-            result: ExitKind::Crash,
-            elapsed_time: None,
-            input_hash: 0
-        }
-    }
 }
 
 /// A hook that dumps coverage to files
@@ -288,8 +319,11 @@ where
             let map = dump_covered_lines();
             let corpus = state.corpus();
             let testcase = corpus.get(id)?.borrow();
-            let old_corpus_meta: &OldCorpusMeta = testcase.metadata_map().get::<OldCorpusMeta>().unwrap();
-            
+            // Inputs without an execution info can not be placed in time
+            let Some(execution_meta) = testcase.metadata_map().get::<ExecutionInfoMeta>() else {
+                return Ok(());
+            };
+
             match fs::OpenOptions::new().create(true).append(true).open(PathBuf::from(output_dir).join(COVERAGE_DUMP)) {
                 Ok(mut f) => {
                     let mut output_str = String::new();
@@ -301,14 +335,7 @@ where
                         }
                         hit_sum = hit_sum + loc.hits;
                     }
-                    let elapsed_time: Duration = match old_corpus_meta.elapsed_time {
-                        Some(_el) => {
-                            _el
-                        },
-                        None => {
-                            return Ok(());
-                        }
-                    };
+                    let elapsed_time = execution_meta.info.elapsed_time;
                     output_str.push_str(format!("HITS:{:?} ELAPSED_TIME:{:?} UNIQUE_HITS:{:?}\n", hit_sum, elapsed_time, unique_edges).as_str());
                     match f.write(output_str.as_bytes()) {
                         Ok(_) => {},
@@ -627,24 +654,24 @@ impl MFuzzer {
         breakpoints
     }
 
-    fn _qemu_run(qemu: Qemu, crash_breakpoints: HashMap<GuestAddr, String>, ok_breakpoints: HashMap<GuestAddr, String>) -> (ExitKind, String, GuestAddr, String) {
+    fn _qemu_run(qemu: Qemu, crash_breakpoints: HashMap<GuestAddr, String>, ok_breakpoints: HashMap<GuestAddr, String>) -> (ExitKind, String, Option<BreakpointHit>) {
         let mut _ret_exit = ExitKind::Ok;
-        let mut _breakpoint = 0;
-        let mut _breakpoint_name = String::new();
+        let mut _breakpoint = None;
         let mut _exit_reason = String::new();
         unsafe {
             match qemu.run() {
                 Ok(QemuExitReason::Breakpoint(_b)) => { 
+                    let mut name = None;
                     if crash_breakpoints.contains_key(&_b) {
                         _ret_exit = ExitKind::Crash;
-                        _breakpoint_name = crash_breakpoints.get(&_b).unwrap().to_string();
+                        name = crash_breakpoints.get(&_b).cloned();
                     } else if ok_breakpoints.contains_key(&_b)  {
                         _ret_exit = ExitKind::Ok;
-                        _breakpoint_name = ok_breakpoints.get(&_b).unwrap().to_string();
+                        name = ok_breakpoints.get(&_b).cloned();
                     } else {
                         _ret_exit = ExitKind::Ok;
                     }
-                    _breakpoint = _b;
+                    _breakpoint = Some(BreakpointHit { address: _b as u64, name });
                     _exit_reason = String::from("QemuExitReason::Breakpoint");
                 },
                 Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
@@ -671,33 +698,8 @@ impl MFuzzer {
                     _exit_reason = String::from("UNKNOWN");
                 } 
             }       
-            return (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name)
+            return (_ret_exit, _exit_reason, _breakpoint)
         }
-    }
-
-    fn _save_run_to_log_file(&self, mut msg: LogMessage, start_time: Instant, input: ValueInput<Vec<u8>>) {
-        let test_campaign_log: PathBuf = [self.output.clone(), PathBuf::from(TEST_CASES_LOG)].iter().collect();
-        match fs::OpenOptions::new().create(true).append(true).open(test_campaign_log) {
-            Ok(mut f) => {
-                let elapsed_time = start_time.elapsed();
-                let input_hash = generic_hash_std(&input);
-                msg.elapsed_time = Some(elapsed_time);
-                msg.input_hash = input_hash;
-
-                match serde_json::to_string(&msg) {
-                    Ok(mut _lstring) => {
-                        _lstring.push('\n');
-
-                        match f.write(_lstring.as_bytes()) {
-                            Ok(_) => {},
-                            Err(_) => {}
-                        }    
-                    },
-                    Err(_e) => {}
-                }
-            },
-            Err(_) => {}
-        };
     }
 
     // ------------------------------------------------------------------------------- End of util functions -------------------------------------------------------------------------------
@@ -749,8 +751,8 @@ impl MFuzzer {
             };
 
             
-            let (ret, exit_reason, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-            info!(self.flog, "Exit reason @ {exit_reason}");
+            let (ret, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+            info!(self.flog, "Exit reason @ {exit_reason}, breakpoint: {breakpoint:x?}");
             ret
         };
 
@@ -842,10 +844,12 @@ impl MFuzzer {
                 MaxMapFeedback::new(&edges_observer),
                 TimeFeedback::new(&time_observer),
                 // TimeoutFeedback::new()
+                // Attaches how the execution ended (breakpoint hit, elapsed time) to the new testcase
+                ExecutionInfoFeedback
             );
 
             // Objectives in the LibAFL universe, is the set of conditions that make an execution a crash
-            let mut objective = feedback_or_fast!(CrashFeedback::new());
+            let mut objective = feedback_or_fast!(CrashFeedback::new(), ExecutionInfoFeedback);
 
             // create the emulator
             let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
@@ -865,12 +869,11 @@ impl MFuzzer {
             // Save the snapshot
             // qemu.save_snapshot("uboot_snapshot", true);
             // Here is the harness, the code that will handle the input for every execution
-            let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+            let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
                 let qemu = emulator.qemu();
                 // create a temp buffer with the input
                 let mut new_byte_in = input.clone();
 
-                let mut log_message: LogMessage = LogMessage::default();
                 // add the next line (\n) character at the end of the input. This is combined with the 
                 // libafl code that was added to U-BOOt to handle the input:
                 // Here is the code itself that handles the input. It check s whether the previous character 
@@ -899,13 +902,12 @@ impl MFuzzer {
                         },
                         _ => {}
                     };
-                    let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+                    let (_ret_exit, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                     qemu.restore_fast_snapshot(snap);
-                    log_message.result = _ret_exit;
-                    log_message.exit_reason = Some(_exit_reason);
-                    log_message.breakpoint = _breakpoint as u64;
-                    log_message.breakpoint_name = Some(_breakpoint_name);
-                    self._save_run_to_log_file(log_message, start_time, input.clone());
+                    // For ExecutionInfoFeedback to attach it to the testcase, if the input becomes one
+                    state.add_metadata(LastExecutionMeta {
+                        info: ExecutionInfo { exit_reason, breakpoint, elapsed_time: start_time.elapsed() }
+                    });
                     _ret_exit
                 }
             };
@@ -1013,7 +1015,7 @@ impl MFuzzer {
         }
     }
 
-    pub fn coverage_dump_uart(&mut self, corpus_dir_input: PathBuf, log_file: PathBuf) {
+    pub fn coverage_dump_uart(&mut self, corpus_dir_input: PathBuf) {
         info!(self.flog, "Dump U-BOOT UART coverage");
 
         let timeout = Duration::from_millis(self.timeout);
@@ -1047,55 +1049,9 @@ impl MFuzzer {
         )
         .unwrap();
 
-        let paths = fs::read_dir(&corpus_dir);
-
-        debug!(self.slog, "Searching for input metadata in the logfile");
-
         // --------------------------------------------------------------------------------- Load inputs into fuzzer memory
-        let input_to_offsets: HashMap<u64, Vec::<(Option<OffsetInfo>, Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
-        for path in paths.unwrap() {
-            match path {
-                Ok(_f) => {
-                    let dir_entry_path = _f.path();
-                    if dir_entry_path.is_file() {
-                        
-                        let path_string = dir_entry_path.file_name().unwrap().to_str().unwrap();
-                        let fc: char = path_string.chars().nth(0).unwrap();
-
-                        if fc != '.' && !path_string.ends_with("metadata") {
-
-                            let mut file = File::open(&dir_entry_path).expect("No file found");
-                            let mut buffer = vec![];
-                            file.read_to_end(&mut buffer).expect("Buffer overflow");
-
-                            let filename = dir_entry_path.to_str().unwrap();
-                            let file_name = u64::from_str_radix(dir_entry_path.file_name().unwrap().to_str().unwrap(), 16).unwrap();
-                            
-                            let offset_elapsed_time_vec: &Vec::<(Option<OffsetInfo>, Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
-                            for ofe in offset_elapsed_time_vec {
-
-                                let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(BytesInput::new(buffer.clone()));
-                                
-                                // Inputs of FIT campaigns have the field they were executed at (UART ones do not)
-                                if let Some(offset_info) = ofe.0 {
-                                    testcase.add_metadata(FitImageInputOffsetMeta { offset_info });
-                                }
-                                testcase.add_metadata(OldCorpusMeta {
-                                    elapsed_time: ofe.1
-                                });
-                                
-                                *testcase.filename_mut() = Some(filename.to_string());
-                                info!(self.flog, "Added file: {:?}", dir_entry_path);
-                                state.corpus_mut().add(testcase).unwrap();
-                            }
-                            
-                        }
-                    }
-                },
-                Err(_e) =>{
-                    error!(self.flog, "Could not open directory: {:?}", _e);
-                }
-            }
+        for testcase in self._load_campaign_corpus(&corpus_dir) {
+            state.corpus_mut().add(testcase).unwrap();
         }
         // -----------------------------------------------------------------------------------------------------------------
         state.add_metadata(ReplayRestarterMetadata::new());
@@ -1140,7 +1096,7 @@ impl MFuzzer {
                     },
                     _ => {}
                 };
-                let (_ret_exit, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+                let (_ret_exit, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                 qemu.restore_fast_snapshot(snap);
                 _ret_exit
             }
@@ -1173,45 +1129,48 @@ impl MFuzzer {
     }
 
 
-    fn find_log_input_entry(log_file: PathBuf) -> HashMap<u64, Vec::<(Option<OffsetInfo>, Option<Duration>)>> {
-        let file = File::open(&log_file).unwrap();
-        let reader = BufReader::new(file);
+    /// Load the testcases of a previous campaign, together with the metadata the corpus stored next to them
+    /// (FIT field, execution info). The corpus writes a `.<input>_<n>.metadata` file every time the same input
+    /// is added (e.g. the same bytes found at two FIT fields), so a testcase is created per metadata file
+    fn _load_campaign_corpus(&self, corpus_dir: &Path) -> Vec<Testcase<BytesInput>> {
+        let mut testcases = Vec::new();
+        let entries = fs::read_dir(corpus_dir).unwrap_or_else(|e| panic!("Could not read corpus dir {}: {e}", corpus_dir.display()));
+        for entry in entries.flatten() {
+            let metadata_path = entry.path();
+            let Some(file_name) = metadata_path.file_name().and_then(|n| n.to_str()) else { continue };
+            // .<input>.metadata, or .<input>_<n>.metadata when the corpus uses locking
+            let Some(stem) = file_name.strip_prefix('.').and_then(|n| n.strip_suffix(".metadata")) else { continue };
+            let input_name = match stem.rsplit_once('_') {
+                Some((name, ctr)) if ctr.parse::<u32>().is_ok() => name,
+                _ => stem,
+            };
+            let input_path = corpus_dir.join(input_name);
+            let Ok(input) = fs::read(&input_path) else {
+                warn!(self.flog, "No input file for metadata file {:?}", metadata_path);
+                continue;
+            };
+            let Some(metadata) = fs::read_to_string(&metadata_path).ok().and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok()) else {
+                warn!(self.flog, "Could not parse metadata file {:?}", metadata_path);
+                continue;
+            };
 
-        let mut hm = HashMap::<u64, Vec::<(Option<OffsetInfo>, Option<Duration>)>>::new();
-        for line in reader.lines() {
-            match line {
-                Ok(_line) => {
-                    let log_message: LogMessage = match serde_json::from_str(&_line) {
-                        Ok(_lm) => {
-                            _lm
-                        },
-                        Err(_e) => {
-                            continue;
-                        }
-                    };
-                    match hm.get_mut(&log_message.input_hash) {
-                        Some(mut _vec) => {
-                            // Keep only the first (earliest) execution of an input at each FIT field
-                            let offset_exists = _vec.iter().any(|(offset_info, _)| *offset_info == log_message.offset_info);
-
-                            if !offset_exists {
-                                _vec.push((log_message.offset_info, log_message.elapsed_time));
-                            }
-                        },
-                        None => {
-                            hm.insert(log_message.input_hash, vec![(log_message.offset_info, log_message.elapsed_time)]);
-                        }
-                    };
-                },
-                Err(_er) => {
-                    continue;
-                }
+            let mut testcase = Testcase::new(BytesInput::new(input));
+            // Inputs of FIT campaigns have the field they were executed at (UART ones do not)
+            if let Some(offset_meta) = stored_metadata::<FitImageInputOffsetMeta>(&metadata) {
+                testcase.add_metadata(offset_meta);
             }
+            match stored_metadata::<ExecutionInfoMeta>(&metadata) {
+                Some(execution_meta) => testcase.add_metadata(execution_meta),
+                None => warn!(self.flog, "No execution info in {:?} (corpus of an older fuzzer version?)", metadata_path),
+            }
+            *testcase.filename_mut() = Some(input_path.to_string_lossy().into_owned());
+            info!(self.flog, "Added file: {:?}", input_path);
+            testcases.push(testcase);
         }
-        hm
+        testcases
     }
 
-    pub fn coverage_dump_fit(&mut self, corpus_dir_input: PathBuf, log_file: PathBuf) {
+    pub fn coverage_dump_fit(&mut self, corpus_dir_input: PathBuf) {
         info!(self.flog, "Dump U-BOOT FIT coverage");
 
         let timeout = Duration::from_millis(self.timeout);
@@ -1231,51 +1190,8 @@ impl MFuzzer {
         )
         .unwrap();
 
-        let paths = fs::read_dir(&corpus_dir);
-
-        info!(self.flog, "Searching for input metadata in the logfile");
-        let input_to_offsets: HashMap<u64, Vec::<(Option<OffsetInfo>, Option<Duration>)>> = MFuzzer::find_log_input_entry(log_file.clone());
-        for path in paths.unwrap() {
-            match path {
-                Ok(_f) => {
-                    let dir_entry_path = _f.path();
-                    if dir_entry_path.is_file() {
-                        
-                        let path_string = dir_entry_path.file_name().unwrap().to_str().unwrap();
-                        let fc: char = path_string.chars().nth(0).unwrap();
-
-                        if fc != '.' && !path_string.ends_with("metadata") {
-
-                            let mut file = File::open(&dir_entry_path).expect("No file found");
-                            let mut buffer = vec![];
-                            file.read_to_end(&mut buffer).expect("Buffer overflow");
-
-                            let filename = dir_entry_path.to_str().unwrap();
-                            let file_name = u64::from_str_radix(dir_entry_path.file_name().unwrap().to_str().unwrap(), 16).unwrap();
-                            
-                            let offset_elapsed_time_vec: &Vec::<(Option<OffsetInfo>, Option<Duration>)> = input_to_offsets.get(&file_name).unwrap();
-                            for ofe in offset_elapsed_time_vec {
-                                let mut testcase: Testcase<libafl::inputs::ValueInput<Vec<u8>>> = Testcase::new(BytesInput::new(buffer.clone()));
-
-                                // Inputs of FIT campaigns have the field they were executed at (UART ones do not)
-                                if let Some(offset_info) = ofe.0 {
-                                    testcase.add_metadata(FitImageInputOffsetMeta { offset_info });
-                                }
-                                testcase.add_metadata(OldCorpusMeta {
-                                    elapsed_time: ofe.1
-                                });
-                                
-                                *testcase.filename_mut() = Some(filename.to_string());
-                                info!(self.flog, "Added file: {:?}", dir_entry_path);
-                                state.corpus_mut().add(testcase).unwrap();
-                            }
-                        }
-                    }
-                },
-                Err(_e) =>{
-                    error!(self.flog, "Could not open directory: {:?}", _e);
-                }
-            }
+        for testcase in self._load_campaign_corpus(&corpus_dir) {
+            state.corpus_mut().add(testcase).unwrap();
         }
         state.add_metadata(ReplayRestarterMetadata::new());
         let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
@@ -1315,7 +1231,7 @@ impl MFuzzer {
             let target = new_byte_in.target_bytes();
             let buf = target.to_slice();
 
-            // Replay the input at the offset it was recorded with in the campaign log
+            // Replay the input at the offset it was recorded with in its metadata
             let fit_offset = current_testcase_fit_offset(state).unwrap_or_else(|| {
                 warn!(self.flog, "No FIT offset recorded for the replayed input, selecting a random one");
                 select_fit_offset_and_len(state, &fit_image)
@@ -1324,7 +1240,7 @@ impl MFuzzer {
             debug!(self.flog, "Input buf: {:?} at offset {:?}", String::from_utf8_lossy(buf), fit_offset);
             inject_fit_input(qemu, &fit_image_buff, &fit_offset, buf);
             unsafe {
-                let (_ret_exit, _, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+                let (_ret_exit, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                 qemu.restore_fast_snapshot(snap);
                 _ret_exit
             }
@@ -1394,10 +1310,12 @@ impl MFuzzer {
                 TimeFeedback::new(&time_observer),
                 TimeoutFeedback::new(),
                 // Attaches the FIT image offset that the input was run at, to the new testcase
-                FitOffsetFeedback
+                FitOffsetFeedback,
+                // Attaches how the execution ended (breakpoint hit, elapsed time) to the new testcase
+                ExecutionInfoFeedback
             );
             // A feedback to choose if an input is a solution or not
-            let mut objective = feedback_or_fast!(CrashFeedback::new(), FitOffsetFeedback);
+            let mut objective = feedback_or_fast!(CrashFeedback::new(), FitOffsetFeedback, ExecutionInfoFeedback);
 
             let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
 
@@ -1430,23 +1348,19 @@ impl MFuzzer {
                 let target = new_byte_in.target_bytes();
                 let buf = target.to_slice();
 
-                let mut log_message: LogMessage = LogMessage::default();
                 let offset_info = fit_offset_for_execution(state, &fit_image);
                 // For FitOffsetFeedback to attach the field to the testcase, if the input becomes one
                 state.add_metadata(LastFitOffsetMeta { offset_info });
-                log_message.offset_info = Some(offset_info);
 
                 inject_fit_input(qemu, &fit_image_buff, &offset_info, buf);
                 unsafe {
-                    let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+                    let (_ret_exit, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
                     
                     qemu.restore_fast_snapshot(snap);
-                    log_message.result = _ret_exit;
-                    log_message.exit_reason = Some(_exit_reason);
-                    log_message.breakpoint = _breakpoint as u64;
-                    log_message.breakpoint_name = Some(_breakpoint_name);
-                    // Hash the trimmed input, the same one FitOffsetFeedback stores, so input_hash matches the corpus file name
-                    self._save_run_to_log_file(log_message, start_time, BytesInput::new(trim_to_field(buf, &offset_info).to_vec()));
+                    // For ExecutionInfoFeedback to attach it to the testcase, if the input becomes one
+                    state.add_metadata(LastExecutionMeta {
+                        info: ExecutionInfo { exit_reason, breakpoint, elapsed_time: start_time.elapsed() }
+                    });
                     _ret_exit
                 }
             };
@@ -1598,7 +1512,8 @@ impl MFuzzer {
             let target = new_byte_in.target_bytes();
             let buf = target.to_slice();
             inject_fit_input(qemu, &fit_image_buff, &offset_info, buf);
-            let (_ret_exit, _exit_reason, _breakpoint, _breakpoint_name) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+            let (_ret_exit, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
+            info!(self.flog, "Exit reason @ {exit_reason}, breakpoint: {breakpoint:x?}");
             _ret_exit
         };
         let mut feedback = feedback_or!(
@@ -1682,6 +1597,63 @@ mod tests {
         let mut state = NopState::<BytesInput>::new();
         state.add_metadata(LastFitOffsetMeta { offset_info: NAME_OFF });
         assert_eq!(append(&mut state, b"AB").input().as_ref().unwrap().as_ref(), b"AB");
+    }
+
+    fn execution_info(name: &str, secs: u64) -> ExecutionInfo {
+        ExecutionInfo {
+            exit_reason: String::from("QemuExitReason::Breakpoint"),
+            breakpoint: Some(BreakpointHit { address: 0x8020_1234, name: Some(name.to_string()) }),
+            elapsed_time: Duration::from_secs(secs),
+        }
+    }
+
+    #[test]
+    fn attaches_last_execution_info() {
+        let mut state = NopState::<BytesInput>::new();
+        state.add_metadata(LastExecutionMeta { info: execution_info("do_reset", 3) });
+        let mut testcase = Testcase::new(BytesInput::new(b"A".to_vec()));
+        Feedback::<(), BytesInput, (), _>::append_metadata(&mut ExecutionInfoFeedback, &mut state, &mut (), &(), &mut testcase).unwrap();
+        assert_eq!(testcase.metadata::<ExecutionInfoMeta>().unwrap().info, execution_info("do_reset", 3));
+    }
+
+    #[test]
+    fn loads_corpus_written_by_libafl_with_its_metadata() {
+        let dir = std::env::temp_dir().join(format!("mfuzzer-corpus-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut corpus = InMemoryOnDiskCorpus::<BytesInput>::new(&dir).unwrap();
+        // The same bytes found at two FIT fields: one input file, two metadata files
+        let other_field = OffsetInfo { offset: 0x200, ..NAME_OFF };
+        for (offset_info, secs) in [(NAME_OFF, 1), (other_field, 2)] {
+            let mut testcase = Testcase::new(BytesInput::new(b"ABCD".to_vec()));
+            testcase.add_metadata(FitImageInputOffsetMeta { offset_info });
+            testcase.add_metadata(ExecutionInfoMeta { info: execution_info("kasan_bug_report_breakpoint", secs) });
+            corpus.add(testcase).unwrap();
+        }
+
+        let discard = Logger::root(slog::Discard, slog::o!());
+        let mfuzzer = MFuzzer::new_coverage_dump_fit(discard.clone(), discard, PathBuf::new(), 0, PathBuf::new(), BreakpointSet::default());
+        let mut loaded: Vec<(OffsetInfo, ExecutionInfo)> = mfuzzer._load_campaign_corpus(&dir).into_iter().map(|tc| {
+            assert_eq!(tc.input().as_ref().unwrap().as_ref(), b"ABCD");
+            (tc.metadata::<FitImageInputOffsetMeta>().unwrap().offset_info, tc.metadata::<ExecutionInfoMeta>().unwrap().info.clone())
+        }).collect();
+        loaded.sort_by_key(|(_, info)| info.elapsed_time);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(loaded, vec![
+            (NAME_OFF, execution_info("kasan_bug_report_breakpoint", 1)),
+            (other_field, execution_info("kasan_bug_report_breakpoint", 2)),
+        ]);
+    }
+
+    #[test]
+    fn stored_metadata_skips_unknown_and_stale_entries() {
+        let file: serde_json::Value = serde_json::from_str(&format!(r#"{{"metadata": {{"map": {{
+            "some::other::Type": ["some::other::Type", {{"x": 1}}],
+            "{}": ["{}", {{"offset_type": {{"offset": 1, "length": 4, "node_type": "PropertyNameOff"}}}}]
+        }}}}}}"#, type_name::<FitImageInputOffsetMeta>(), type_name::<FitImageInputOffsetMeta>())).unwrap();
+        // Old field name (offset_type): not deserializable, so ignored instead of failing the whole file
+        assert!(stored_metadata::<FitImageInputOffsetMeta>(&file).is_none());
+        assert!(stored_metadata::<ExecutionInfoMeta>(&file).is_none());
     }
 
     #[test]

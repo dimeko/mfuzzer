@@ -131,10 +131,6 @@ struct DumpCoverageFIT {
     /// The folder containing the corpus files
     #[arg(short, long, required=true)]
     corpus_folder: PathBuf,
-
-    /// The fuzzing campaign log file
-    #[arg(short, long, required=true)]
-    log_file: PathBuf,
 }
 
 #[derive(Args)]
@@ -142,10 +138,6 @@ struct DumpCoverageUART {
     /// The folder containing the corpus files
     #[arg(short, long, required=true)]
     corpus_folder: PathBuf,
-
-    /// The fuzzing campaign log file
-    #[arg(short, long, required=true)]
-    log_file: PathBuf,
 }
 
 /// Create the file logger for the fuzzer
@@ -246,7 +238,7 @@ pub fn main() {
                 cli.kernel.clone(),
                 breakpoints.dump_coverage_fit
             );
-            mfuzzer.coverage_dump_fit(_args.corpus_folder.clone(), _args.log_file.clone());
+            mfuzzer.coverage_dump_fit(_args.corpus_folder.clone());
         },
         Commands::DumpCoverageUART(_args) => {
             let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_uart(
@@ -256,7 +248,7 @@ pub fn main() {
                 cli.kernel.clone(),
                 breakpoints.dump_coverage_uart
             );
-            mfuzzer.coverage_dump_uart(_args.corpus_folder.clone(), _args.log_file.clone());
+            mfuzzer.coverage_dump_uart(_args.corpus_folder.clone());
         }
     };
 }

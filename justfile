@@ -78,9 +78,9 @@ eval-fit input offset length: build-fuzzer
 
 # Dump the coverage map of a campaign corpus (uart | fit)
 [group('run')]
-coverage target corpus log_file: build-fuzzer
+coverage target corpus: build-fuzzer
     {{ if target == "fit" { \
-        bin + " " + common + " dump-coverage-fit --corpus-folder " + corpus + " --log-file " + log_file + " --fit-image " + fit_image \
+        bin + " " + common + " dump-coverage-fit --corpus-folder " + corpus + " --fit-image " + fit_image \
     } else if target == "uart" { \
-        bin + " " + common + " dump-coverage-uart --corpus-folder " + corpus + " --log-file " + log_file \
+        bin + " " + common + " dump-coverage-uart --corpus-folder " + corpus \
     } else { error("target must be 'uart' or 'fit'") } }}

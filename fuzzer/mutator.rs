@@ -17,11 +17,14 @@ use libafl::corpus::CorpusId;
 /// RandBytesMutator::new(|_state| 64)                                  // always 64 bytes
 /// RandBytesMutator::new(|state| state.rand_mut().between(1, 512))     // random length in [1, 512]
 /// ```
+// Not wired into the fuzzer at the moment (see the commented out import in fuzzer.rs)
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct RandBytesMutator<F> {
     size_fn: F,
 }
 
+#[allow(dead_code)]
 impl<F> RandBytesMutator<F> {
     /// Create a new [`RandBytesMutator`] that asks `size_fn` for the input length on every mutation
     pub fn new(size_fn: F) -> Self {

@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use slog::{o, Drain, Logger};
 use std::{fs::OpenOptions, path::{Path, PathBuf}};
 
+mod config;
 mod fuzzer;
 mod fit_parser;
 mod mutator;
@@ -37,7 +38,15 @@ struct Cli {
 
     /// Fuzzer's timeout
     #[arg(short, long, default_value_t = 50)]
-    timeout: u64
+    timeout: u64,
+
+    /// The U-Boot ELF to boot and resolve symbols from
+    #[arg(long, env = "KERNEL")]
+    kernel: PathBuf,
+
+    /// Configuration file (breakpoints etc.)
+    #[arg(long, default_value = config::DEFAULT_CONFIG_PATH)]
+    config: PathBuf
 }
 
 #[derive(Subcommand)]
@@ -173,6 +182,11 @@ pub fn main() {
 
     let flogger = create_file_logger();
     let slogger = create_stdout_logger();    
+    let config = config::Config::load(&cli.config).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    let breakpoints = config.breakpoints;
     match &cli.command {
         Commands::FuzzFIT(_args) => {
             let mut mfuzzer = fuzzer::MFuzzer::new_fit_fuzzer(
@@ -181,7 +195,9 @@ pub fn main() {
                 _args.output.clone(),
                 _args.input.clone(),
                 _args.fit_image.clone(),
-                cli.timeout.clone()
+                cli.timeout.clone(),
+                cli.kernel.clone(),
+                breakpoints.fuzz_fit
                 
             );
             mfuzzer.fuzz_fit_image();
@@ -192,7 +208,9 @@ pub fn main() {
                 flogger,
                 _args.output.clone(),
                 _args.input.clone(),
-                cli.timeout.clone()
+                cli.timeout.clone(),
+                cli.kernel.clone(),
+                breakpoints.fuzz_uart
             );
             mfuzzer.fuzz_uart();
         },
@@ -201,7 +219,9 @@ pub fn main() {
                 slogger, 
                 flogger,
                 _args.input.clone(),
-                cli.timeout.clone()
+                cli.timeout.clone(),
+                cli.kernel.clone(),
+                breakpoints.evaluate_uart
             );
             mfuzzer.evaluate_uart_input();
         },
@@ -211,7 +231,9 @@ pub fn main() {
                 flogger,
                 _args.input.clone(),
                 _args.fit_image.clone(),
-                cli.timeout.clone()
+                cli.timeout.clone(),
+                cli.kernel.clone(),
+                breakpoints.evaluate_fit
             );
             mfuzzer.evaluate_fit_input(_args.offset.clone(), _args.length.clone());
         },
@@ -220,7 +242,9 @@ pub fn main() {
                 slogger, 
                 flogger,
                 _args.fit_image.clone(),
-                cli.timeout.clone()
+                cli.timeout.clone(),
+                cli.kernel.clone(),
+                breakpoints.dump_coverage_fit
             );
             mfuzzer.coverage_dump_fit(_args.corpus_folder.clone(), _args.log_file.clone());
         },
@@ -228,7 +252,9 @@ pub fn main() {
             let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_uart(
                 slogger, 
                 flogger,
-                cli.timeout.clone()
+                cli.timeout.clone(),
+                cli.kernel.clone(),
+                breakpoints.dump_coverage_uart
             );
             mfuzzer.coverage_dump_uart(_args.corpus_folder.clone(), _args.log_file.clone());
         }

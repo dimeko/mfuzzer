@@ -35,7 +35,7 @@ Crash file: `cat final-results/uart_2h_mutators:ht/crashes/40248ed57d8a8bf6`
 
 Patch U-Boot
 ```bash
-UBOOT_PATH=../u-boot-original/u-boot/ cargo make patch_uboot_uart
+UBOOT_PATH=../u-boot-original/u-boot/ just patch uart
 ```
 
 Set the autoboot command to:

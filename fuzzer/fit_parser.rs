@@ -1,4 +1,3 @@
-use fdt::nodes::AsNode;
 use fdt::parsing::Panic;
 use fdt::parsing::unaligned::UnalignedParser;
 use fdt::{Fdt, FdtError};

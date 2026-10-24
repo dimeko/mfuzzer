@@ -24,7 +24,7 @@ default = [
 ]
 
 [dependencies]
-clap = { version = "4.5.18", features = ["derive"] }
+clap = { version = "4.5.18", features = ["derive", "env"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
 libafl = { path = "../LibAFL/crates/libafl" }
@@ -47,6 +47,7 @@ serde_anymap = { version = "0.15.4", features = ["serdeany_autoreg"] }
 cargo-make = "0.37.24"
 serde = "1.0.219" 
 serde_json = "1.0.149"
+serde_yaml = "0.9.34"
 serde-hex = "0.1.0"
 rand = "0.9.1"
 # binwalk = { path = "../../dev/binwalk" }

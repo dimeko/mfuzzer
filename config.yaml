@@ -1,0 +1,64 @@
+# mfuzzer configuration
+#
+# breakpoints.<command>.exit_ok : U-Boot symbols that end an execution normally (ExitKind::Ok)
+# breakpoints.<command>.crash   : U-Boot symbols that are reported as a crash (ExitKind::Crash)
+#
+# Symbols are resolved in the U-Boot ELF ($KERNEL) and shifted by U-Boot's relocation offset.
+# A symbol missing from the ELF aborts the run. Both lists default to empty.
+
+breakpoints:
+  fuzz_uart:
+    exit_ok:
+      - libafl_exit_ok
+      - do_reset
+      - reset_cpu
+      - do_poweroff
+      - sysreset_walk
+    crash:
+      - kasan_bug_report_breakpoint
+
+  # Was disabled in code (commented out). Uncomment to stop on these during evaluation.
+  evaluate_uart:
+    exit_ok: []
+      # - libafl_exit_ok
+      # - do_reset
+      # - reset_cpu
+    crash: []
+      # - kasan_bug_report_breakpoint
+
+  dump_coverage_uart:
+    exit_ok:
+      - libafl_exit_ok
+      - do_reset
+      - reset_cpu
+      - bootm_load_os
+    crash:
+      - kasan_bug_report_breakpoint
+
+  fuzz_fit:
+    exit_ok:
+      # - successful_image_verification_breakpoint1
+      # - successful_image_verification_breakpoint2
+      # - successful_image_verification_breakpoint3
+      - do_reset
+      - reset_cpu
+      - bootm_disable_interrupts
+    crash:
+      - kasan_bug_report_breakpoint
+
+  evaluate_fit:
+    exit_ok:
+      - do_reset
+      - reset_cpu
+      - bootm_disable_interrupts
+    crash:
+      - kasan_bug_report_breakpoint
+
+  dump_coverage_fit:
+    exit_ok:
+      - successful_image_verification_breakpoint
+      - do_reset
+      - reset_cpu
+      - bootm_disable_interrupts
+    crash:
+      - kasan_bug_report_breakpoint

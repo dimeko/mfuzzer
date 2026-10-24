@@ -125,6 +125,8 @@ args = [
   "${EVALUATE_INPUT_FILE}",
   "--offset",
   "${EVALUATE_FIT_OFFSET}",
+  "--length",
+  "${EVALUATE_INPUT_LENGTH}",
   "--fit-image",
   "./corpus/linux_image/fit.itb"
 ]

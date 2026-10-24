@@ -1,11 +1,13 @@
 use fdt::nodes::AsNode;
+use fdt::parsing::Panic;
+use fdt::parsing::unaligned::UnalignedParser;
 use fdt::{Fdt, FdtError};
 use serde::{Deserialize, Serialize};
 
 /// Size of an FDT token (`FDT_BEGIN_NODE`, `FDT_PROP`, ...) and of the property `len` and `nameoff` fields
 const FDT_CELL_SIZE: usize = 4;
 
-/// The kind of FIT image field an [`OffsetType`] points to
+/// The kind of FIT image field an [`OffsetInfo`] points to
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum NodeType {
     Node,
@@ -16,15 +18,16 @@ pub enum NodeType {
 
 /// A FIT image field: its offset from the start of the image, its length and its kind
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct OffsetType {
+pub struct OffsetInfo {
     pub offset: usize,
     pub length: usize,
     pub node_type: NodeType
 }
 
+
 /// The fields of a FIT image that the fuzzer can overwrite with its inputs
 pub struct FitImage {
-    offsets: Vec<OffsetType>
+    offsets: Vec<OffsetInfo>
 }
 
 impl FitImage {
@@ -34,13 +37,11 @@ impl FitImage {
     ///
     /// Empty fields (the root node name, properties without a value) are skipped.
     /// The fields are in image order
-    pub fn new(bytes: &[u8]) -> Result<Self, FdtError> {
-        let fdt = Fdt::new_unaligned(bytes)?;
-        let root = fdt.root();
-        let nodes = std::iter::once(root.as_node()).chain(root.all_nodes().map(|(_, node)| node));
-
-        let mut offsets = Vec::new();
-        for node in nodes {
+    fn walk_node_tree<'a>(
+        parent_node: fdt::nodes::Node<'a, (UnalignedParser<'a>, Panic)>,
+        offsets: &mut Vec<OffsetInfo>) {
+        // let mut local_offsets = Vec::new();
+        for node in parent_node.children() {
             // FDT_BEGIN_NODE | name ("name@unit-address", NUL terminated)
             let name = node.name();
             let name_len = match (name.name, name.unit_address) {
@@ -49,8 +50,9 @@ impl FitImage {
                 (name, None) => name.len(),
                 (name, Some(unit_address)) => name.len() + 1 + unit_address.len(),
             };
+            FitImage::walk_node_tree(node, offsets);
             offsets.push(
-                OffsetType {
+                OffsetInfo {
                     offset: node.offset() + FDT_CELL_SIZE,
                     length: name_len,
                     node_type: NodeType::Node
@@ -60,7 +62,7 @@ impl FitImage {
             // FDT_PROP | len | nameoff | value
             for prop in node.properties().iter() {
                 offsets.push(
-                    OffsetType {
+                    OffsetInfo {
                         offset: prop.offset + FDT_CELL_SIZE,
                         length: FDT_CELL_SIZE,
                         node_type: NodeType::PropertyLength
@@ -68,7 +70,7 @@ impl FitImage {
                 );
 
                 offsets.push(
-                    OffsetType {
+                    OffsetInfo {
                         offset: prop.offset + 2 * FDT_CELL_SIZE,
                         length: FDT_CELL_SIZE,
                         node_type: NodeType::PropertyNameOff
@@ -76,7 +78,7 @@ impl FitImage {
                 );
 
                 offsets.push(
-                    OffsetType {
+                    OffsetInfo {
                         offset: prop.offset + 3 * FDT_CELL_SIZE,
                         length: prop.value.len(),
                         node_type: NodeType::PropertyValue
@@ -84,13 +86,20 @@ impl FitImage {
                 );
             }
         }
+        // offsets
 
+    }
+
+    pub fn new(bytes: &[u8]) -> Result<Self, FdtError> {
+        let fdt = Fdt::new_unaligned(bytes)?;
+        let mut offsets = Vec::new();
+        FitImage::walk_node_tree(fdt.find_node("/").unwrap(), &mut offsets);
         offsets.retain(|offset_type| offset_type.length > 0);
 
         Ok(FitImage { offsets })
     }
 
-    pub fn get_offs(&self) -> &[OffsetType] {
+    pub fn get_offs(&self) -> &[OffsetInfo] {
         &self.offsets
     }
 }

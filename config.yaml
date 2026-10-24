@@ -40,6 +40,7 @@ breakpoints:
       - successful_image_verification_breakpoint1
       - successful_image_verification_breakpoint2
       - successful_image_verification_breakpoint3
+      # - successful_image_verification_breakpoint4
       - do_reset
       - reset_cpu
       - bootm_disable_interrupts

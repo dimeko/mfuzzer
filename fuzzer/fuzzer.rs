@@ -117,7 +117,7 @@ fn select_fit_offset_and_len<S>(state: &mut S, fit_image: &FitImage) -> OffsetIn
 where
     S: HasRand,
 {
-    *state.rand_mut().choose(fit_image.get_offs()).expect("FIT image has no fields")
+    state.rand_mut().choose(fit_image.get_offs()).expect("FIT image has no fields").clone()
 }
 
 /// Used by the [`RandBytesMutator`] before every mutation: select a random field,
@@ -147,7 +147,7 @@ where
         .map(|requested| requested.offset_info)
         .or_else(|| current_testcase_fit_offset(state))
         .unwrap_or_else(|| select_fit_offset_and_len(state, fit_image));
-    state.add_metadata(LastFitOffsetMeta { offset_info });
+    state.add_metadata(LastFitOffsetMeta { offset_info: offset_info.clone() });
     offset_info
 }
 
@@ -159,7 +159,7 @@ where
     state
         .current_testcase()
         .ok()
-        .and_then(|tc| tc.metadata_map().get::<FitImageInputOffsetMeta>().map(|m| m.offset_info))
+        .and_then(|tc| tc.metadata_map().get::<FitImageInputOffsetMeta>().map(|m| m.offset_info.clone()))
 }
 
 /// A feedback that never makes an input interesting by itself. It only attaches the FIT image field
@@ -186,11 +186,11 @@ where
     // Runs before the testcase is added to the corpus, so the trimmed input is what gets written to disk
     fn append_metadata(&mut self, state: &mut S, _manager: &mut EM, _observers: &OT, testcase: &mut Testcase<I>) -> Result<(), Error> {
         if let Some(last) = state.metadata_map().get::<LastFitOffsetMeta>() {
-            let offset_info = last.offset_info;
-            testcase.add_metadata(FitImageInputOffsetMeta { offset_info });
+            let offset_info = last.offset_info.clone();
             if let Some(input) = testcase.input_mut() {
                 input.as_mut().truncate(offset_info.length);
             }
+            testcase.add_metadata(FitImageInputOffsetMeta { offset_info });
         }
         Ok(())
     }
@@ -413,7 +413,7 @@ fn inject_fit_input(qemu: Qemu, _: &[u8], offset_info: &OffsetInfo, input: &[u8]
 
 /// The part of an input that fits in a FIT image field, i.e. the bytes that are actually executed
 fn trim_to_field<'a>(input: &'a [u8], offset_info: &OffsetInfo) -> &'a [u8] {
-    &input[..input.len().min(offset_info.length)]
+    &input[..input.len()]
 }
 
 /// Runtime address of a U-Boot symbol. `EasyElf::resolve_symbol` only adds its load address for
@@ -1348,9 +1348,8 @@ impl MFuzzer {
                 let target = new_byte_in.target_bytes();
                 let buf = target.to_slice();
 
+                // Also kept in LastFitOffsetMeta, for FitOffsetFeedback to attach the field to the testcase, if the input becomes one
                 let offset_info = fit_offset_for_execution(state, &fit_image);
-                // For FitOffsetFeedback to attach the field to the testcase, if the input becomes one
-                state.add_metadata(LastFitOffsetMeta { offset_info });
 
                 inject_fit_input(qemu, &fit_image_buff, &offset_info, buf);
                 unsafe {
@@ -1497,7 +1496,7 @@ impl MFuzzer {
         let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
         // The field to write the input to. Its kind comes from the parsed FIT image
         let offset_info = match fit_image.get_offs().iter().find(|field| field.offset == offset) {
-            Some(field) => OffsetInfo { length: legnth, ..*field },
+            Some(field) => OffsetInfo { length: legnth, ..field.clone() },
             None => {
                 error!(self.flog, "Offset {:#x} is not a field of the FIT image. Fields: {:x?}", offset, fit_image.get_offs());
                 return;
@@ -1572,7 +1571,7 @@ mod tests {
     use crate::fit_parser::NodeType;
     use libafl::state::NopState;
 
-    const NAME_OFF: OffsetInfo = OffsetInfo { offset: 0x100, length: 4, node_type: NodeType::PropertyNameOff };
+    const NAME_OFF: OffsetInfo = OffsetInfo { node_name: String::new(), prop_name: String::new(), offset: 0x100, length: 4, node_type: NodeType::PropertyNameOff };
 
     fn append(state: &mut NopState<BytesInput>, bytes: &[u8]) -> Testcase<BytesInput> {
         let mut testcase = Testcase::new(BytesInput::new(bytes.to_vec()));
@@ -1622,8 +1621,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut corpus = InMemoryOnDiskCorpus::<BytesInput>::new(&dir).unwrap();
         // The same bytes found at two FIT fields: one input file, two metadata files
-        let other_field = OffsetInfo { offset: 0x200, ..NAME_OFF };
-        for (offset_info, secs) in [(NAME_OFF, 1), (other_field, 2)] {
+        let other_field = OffsetInfo { node_name: String::from("kernel_1"), prop_name: String::from("data"), offset: 0x200, ..NAME_OFF };
+        for (offset_info, secs) in [(NAME_OFF, 1), (other_field.clone(), 2)] {
             let mut testcase = Testcase::new(BytesInput::new(b"ABCD".to_vec()));
             testcase.add_metadata(FitImageInputOffsetMeta { offset_info });
             testcase.add_metadata(ExecutionInfoMeta { info: execution_info("kasan_bug_report_breakpoint", secs) });
@@ -1634,7 +1633,7 @@ mod tests {
         let mfuzzer = MFuzzer::new_coverage_dump_fit(discard.clone(), discard, PathBuf::new(), 0, PathBuf::new(), BreakpointSet::default());
         let mut loaded: Vec<(OffsetInfo, ExecutionInfo)> = mfuzzer._load_campaign_corpus(&dir).into_iter().map(|tc| {
             assert_eq!(tc.input().as_ref().unwrap().as_ref(), b"ABCD");
-            (tc.metadata::<FitImageInputOffsetMeta>().unwrap().offset_info, tc.metadata::<ExecutionInfoMeta>().unwrap().info.clone())
+            (tc.metadata::<FitImageInputOffsetMeta>().unwrap().offset_info.clone(), tc.metadata::<ExecutionInfoMeta>().unwrap().info.clone())
         }).collect();
         loaded.sort_by_key(|(_, info)| info.elapsed_time);
         fs::remove_dir_all(&dir).unwrap();
@@ -1649,7 +1648,7 @@ mod tests {
     fn stored_metadata_skips_unknown_and_stale_entries() {
         let file: serde_json::Value = serde_json::from_str(&format!(r#"{{"metadata": {{"map": {{
             "some::other::Type": ["some::other::Type", {{"x": 1}}],
-            "{}": ["{}", {{"offset_type": {{"offset": 1, "length": 4, "node_type": "PropertyNameOff"}}}}]
+            "{}": ["{}", {{"offset_type": {{"node_name": "kernel_1", "prop_name": "data", "offset": 1, "length": 4, "node_type": "PropertyNameOff"}}}}]
         }}}}}}"#, type_name::<FitImageInputOffsetMeta>(), type_name::<FitImageInputOffsetMeta>())).unwrap();
         // Old field name (offset_type): not deserializable, so ignored instead of failing the whole file
         assert!(stored_metadata::<FitImageInputOffsetMeta>(&file).is_none());

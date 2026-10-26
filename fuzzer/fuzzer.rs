@@ -80,7 +80,6 @@ use libafl_targets::{EDGES_MAP_DEFAULT_SIZE, edges_map_mut_ptr};
 const BOOTM_FIT_IMAGE_ADDR: GuestAddr = 0x90000000;
 /// The files holding the data of the FIT images that are stored outside of the FIT (`mkimage -E -p`),
 /// by image node name. They are next to the FIT image (e.g. external_image_files/)
-const EXTERNAL_DATA_FILES: &[(&str, &str)] = &[("kernel", "Image"), ("fdt", "qemu-virt.dtb")];
 const BOOTM_KERNEL_IMAGE_ADDR: GuestAddr = 0x91000000;
 const BOOTM_FDT_IMAGE_ADDR: GuestAddr = 0x92a23a00;
 
@@ -91,7 +90,7 @@ use libafl_targets::{MAX_EDGES_FOUND};
 
 use crate::config::BreakpointSet;
 use crate::FitImages;
-use crate::fit_parser::{self, FitImage, OffsetInfo};
+use crate::fit_parser::{FitImage, OffsetInfo};
 // use crate::mutator::RandBytesMutator;
 
 /// The FIT image field that a testcase was executed at

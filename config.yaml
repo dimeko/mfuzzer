@@ -31,16 +31,14 @@ breakpoints:
       - libafl_exit_ok
       - do_reset
       - reset_cpu
-      - bootm_load_os
+      - do_poweroff
+      - sysreset_walk
     crash:
       - kasan_bug_report_breakpoint
 
   fuzz_fit:
     exit_ok:
-      - successful_image_verification_breakpoint1
-      - successful_image_verification_breakpoint2
-      - successful_image_verification_breakpoint3
-      # - successful_image_verification_breakpoint4
+      - successful_image_verification_breakpoint
       - do_reset
       - reset_cpu
       - bootm_disable_interrupts
@@ -49,6 +47,7 @@ breakpoints:
 
   evaluate_fit:
     exit_ok:
+      - successful_image_verification_breakpoint
       - do_reset
       - reset_cpu
       - bootm_disable_interrupts

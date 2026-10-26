@@ -16,11 +16,11 @@ use serde::de::DeserializeOwned;
 use std::any::type_name;
 use std::time::Instant;
 
-use libafl::corpus::{CorpusId, HasCurrentCorpusId, InMemoryCorpus, OnDiskCorpus, Testcase};
+use libafl::corpus::{CorpusId, HasCurrentCorpusId, InMemoryCorpus, Testcase};
 use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, NopEventManager, SimpleEventManager};
 use libafl::monitors::{MultiMonitor, SimpleMonitor};
 use libafl_bolts::core_affinity::Cores;
-use std::io::{Read, Write};
+use std::io::Write;
 use core::time::Duration;
 use libafl::executors::{ShadowExecutor};
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
@@ -35,8 +35,8 @@ use std::{io, process};
 use libafl::{
     corpus::{Corpus, InMemoryOnDiskCorpus},
     executors::{ExitKind},
-    feedback_or, feedback_or_fast,
-    feedbacks::{CrashFeedback, Feedback, MaxMapFeedback, StateInitializer, TimeFeedback, TimeoutFeedback},
+    feedback_and_fast, feedback_or, feedback_or_fast,
+    feedbacks::{ConstFeedback, CrashFeedback, Feedback, MaxMapFeedback, StateInitializer, TimeFeedback, TimeoutFeedback},
     fuzzer::{Fuzzer, StdFuzzer},
     inputs::{BytesInput, HasTargetBytes},
     mutators::{havoc_mutations::havoc_mutations},
@@ -45,15 +45,14 @@ use libafl::{
     stages::{CalibrationStage, StdMutationalStage},
     state::{HasCorpus, StdState},Error
 };
-use libafl::inputs::ResizableMutator;
 
 use libafl_bolts::os::unix_signals::Signal;
-use libafl_bolts::{Named, ToSlice};
+use libafl_bolts::Named;
 use libafl_bolts::{
     current_nanos,
     ownedref::OwnedMutSlice,
     rands::StdRand,
-    shmem::{ShMemProvider, unix_shmem},
+    shmem::ShMemProvider,
     tuples::{tuple_list},
 };
 
@@ -70,7 +69,7 @@ use libafl_qemu::{
     emu::Emulator,
     executor::QemuExecutor,
     modules::{edges::StdEdgeCoverageModule, EmulatorModuleTuple},
-    FastSnapshotManager, QemuInitError, StdEmulatorDriver
+    FastSnapshotManager, FastSnapshotPtr, QemuInitError, StdEmulatorDriver
 };
 use libafl_targets::{EDGES_MAP_DEFAULT_SIZE, edges_map_mut_ptr};
 
@@ -431,7 +430,7 @@ fn create_edges_observer() -> ExplicitTracking<HitcountsMapObserver<VariableMapO
 /// FIT image from. At most `offset_info.length` bytes are written, so the input never spills over
 /// the next fields. A shorter input only overwrites the beginning of the field and the rest keeps
 /// its original bytes (the original image is restored from the snapshot on every execution)
-fn inject_fit_input(qemu: Qemu, _: &[u8], offset_info: &OffsetInfo, input: &[u8]) {
+fn inject_fit_input(qemu: Qemu, offset_info: &OffsetInfo, input: &[u8]) {
     let bytes = trim_to_field(input, offset_info);
     if bytes.is_empty() {
         return;
@@ -448,10 +447,18 @@ fn trim_to_field<'a>(input: &'a [u8], offset_info: &OffsetInfo) -> &'a [u8] {
 
 /// Runtime address of a U-Boot symbol. `EasyElf::resolve_symbol` only adds its load address for
 /// ET_DYN (PIC) binaries, U-Boot is ET_EXEC and moves itself at runtime (relocate_code), so the
-/// relocation offset found by `MFuzzer::_uboot_reloc_offset` is added here
+/// relocation offset found by `MFuzzer::_relocate` is added here
 fn resolve_uboot_symbol(elf: &EasyElf, name: &str, reloc_offset: GuestAddr) -> GuestAddr {
     let link_address = elf.resolve_symbol(name, reloc_offset).unwrap_or_else(|| panic!("Symbol {name:?} not found")) as GuestAddr;
     link_address.wrapping_add(reloc_offset)
+}
+
+/// Where the inputs are written in U-Boot
+enum Target {
+    /// The UART input buffer (LIBAFL_FUZZ_INPUT_INTERNAL), read by U-Boot's CLI
+    Uart { input_address: GuestAddr },
+    /// A field of the FIT image that do_bootm boots
+    Fit(FitImage),
 }
 
 /// MFuzzer is the main fuzzer that bootstraps, configres and runs the fzz test
@@ -461,31 +468,94 @@ pub struct MFuzzer {
     timeout: u64,
     /// The U-Boot ELF, booted with -bios and used to resolve symbols
     kernel: PathBuf,
-    ok_breakpoints: HashMap<GuestAddr, String>,
-    crash_breakpoints: HashMap<GuestAddr, String>,
+    /// The contents of `kernel`, read once at boot
+    elf: Vec<u8>,
     /// The exit ok and crash symbols of the running command, from the config file
     breakpoints: BreakpointSet,
+    /// The addresses of `breakpoints`: hitting one ends the execution with its ExitKind
+    exits: HashMap<GuestAddr, (String, ExitKind)>,
     /// How far U-Boot moved itself at boot (relocate_code), added to every symbol of the ELF.
-    /// Set by `_uboot_reloc_offset` right after the emulator is created
+    /// Set by `_relocate` right after the emulator is created
     reloc_offset: GuestAddr
 }
 
-// type MState = StdState<InMemoryOnDiskCorpus<BytesInput>, BytesInput, StdRand, InMemoryOnDiskCorpus<BytesInput>>;
-
 impl MFuzzer {
     pub fn new(slog: Logger, flog: Logger, timeout: u64, kernel: PathBuf, breakpoints: BreakpointSet) -> MFuzzer {
-        Self {
-            slog,
-            flog,
-            timeout,
-            kernel,
-            ok_breakpoints: HashMap::new(),
-            crash_breakpoints: HashMap::new(),
-            breakpoints,
-            reloc_offset: 0
-        }
+        Self { slog, flog, timeout, kernel, elf: Vec::new(), breakpoints, exits: HashMap::new(), reloc_offset: 0 }
     }
     // ------------------------------------------------------------------------------- Util functions -------------------------------------------------------------------------------
+
+    /// Runtime address of a U-Boot symbol (see [`resolve_uboot_symbol`])
+    fn symbol(&self, name: &str) -> GuestAddr {
+        let elf = EasyElf::from_slice(&self.elf).expect("Could not parse the U-Boot ELF");
+        resolve_uboot_symbol(&elf, name, self.reloc_offset)
+    }
+
+    /// Boot U-Boot up to where the inputs are injected and take the snapshot that every execution starts from:
+    /// the CLI loop for UART inputs, do_bootm with the FIT image loaded for FIT inputs (`fit`).
+    /// The exit ok and crash breakpoints are set on the way
+    fn boot<C, ET, I, S>(
+        &mut self,
+        modules: ET,
+        fit: Option<&FitImages>,
+    ) -> (Emulator<C, StdCommandManager<S>, StdEmulatorDriver, ET, I, S, FastSnapshotManager>, Target, FastSnapshotPtr)
+    where
+        ET: EmulatorModuleTuple<I, S> + HasAddressFilterTuple,
+        I: HasTargetBytes + Unpin,
+        S: HasExecutions + Unpin,
+    {
+        self.elf = fs::read(&self.kernel).unwrap_or_else(|e| panic!("Could not read the U-Boot ELF {}: {e}", self.kernel.display()));
+        let emu = create_emulator(modules, &self.kernel).expect("Could not create emulator");
+        let qemu = emu.qemu();
+        self._relocate(qemu);
+        self._set_exit_breakpoints(qemu);
+        self._qemu_break_on_symbol(qemu, if fit.is_some() { "do_bootm" } else { "cli_loop" });
+
+        let target = match fit {
+            None => {
+                // The input buffer was relocated with the rest of U-Boot's data
+                let input_address = self.symbol("LIBAFL_FUZZ_INPUT_INTERNAL");
+                info!(self.flog, "libafl_fuzz_input_address @ {input_address:#x}");
+                Target::Uart { input_address }
+            }
+            Some(images) => {
+                // Load the image, and the data of its external images (kernel, fdt), in the emulator memory.
+                // Parse the node offsets once: the inputs are inserted at one of them
+                let fit_image = FitImage::new(&self._load_fit_image_with_external_data(qemu, images)).expect("Could not parse the FIT image");
+                info!(self.flog, "FIT image node offsets: {:x?}", fit_image.get_offs());
+                Target::Fit(fit_image)
+            }
+        };
+        let snap = qemu.create_fast_snapshot(true);
+        (emu, target, snap)
+    }
+
+    /// Run one input from the snapshot and restore it. A UART input is followed by `uart_end`, a FIT input
+    /// is written at the field that `field` selects
+    fn execute(
+        &self,
+        qemu: Qemu,
+        snap: FastSnapshotPtr,
+        target: &Target,
+        input: &[u8],
+        uart_end: u8,
+        field: impl FnOnce(&FitImage) -> OffsetInfo,
+    ) -> (ExitKind, String, Option<BreakpointHit>) {
+        match target {
+            Target::Uart { input_address } => {
+                // The end character makes U-Boot's CLI run the input. See libafl_get_next_buffer_char() in the
+                // patched U-Boot: once the previous character is a new line, the execution exits ok
+                let buf = [input, &[uart_end]].concat();
+                if qemu.write_mem(*input_address, &buf).is_err() {
+                    process::abort();
+                }
+            }
+            Target::Fit(fit_image) => inject_fit_input(qemu, &field(fit_image), input),
+        }
+        let result = self._qemu_run(qemu);
+        unsafe { qemu.restore_fast_snapshot(snap) };
+        result
+    }
 
     /// Load the FIT image to BOOTM_FIT_IMAGE_ADDR and the data of every image of it that is stored outside of the FIT
     /// (see [`EXTERNAL_DATA_FILES`]) to BOOTM_FIT_IMAGE_ADDR + its `data-position`, where U-Boot reads it from.
@@ -499,30 +569,12 @@ impl MFuzzer {
                 qemu.write_mem(address, read(path).as_slice()).unwrap();
             }
         }
-
-        // let external = fit_parser::external_data(&fit_image_buff).expect("Could not parse the FIT image");
-        // let files_dir = self.fit_image.parent().unwrap_or(Path::new("."));
-        // for image in external {
-        //     let file_name = EXTERNAL_DATA_FILES.iter()
-        //         .find(|(image_name, _)| *image_name == image.image_name)
-        //         .map(|(_, file_name)| *file_name)
-        //         .unwrap_or_else(|| panic!("No file for the external data of FIT image {:?} (EXTERNAL_DATA_FILES)", image.image_name));
-        //     let path = files_dir.join(file_name);
-        //     let data = fs::read(&path).unwrap_or_else(|e| panic!("Could not read {}: {e}", path.display()));
-        //     // A rebuilt kernel/fdt needs a rebuilt FIT: the positions and the hashes come from mkimage
-        //     if data.len() != image.size {
-        //         panic!("{} is {} bytes, but its FIT image {:?} has data-size {}. Rebuild the FIT", path.display(), data.len(), image.image_name, image.size);
-        //     }
-        //     let address = BOOTM_FIT_IMAGE_ADDR + image.position as GuestAddr;
-        //     qemu.write_mem(address, data.as_slice()).unwrap();
-        //     info!(self.flog, "Loaded {} ({} bytes) for FIT image {:?} @ {address:#x}", path.display(), data.len(), image.image_name);
-        // }
         fit_image_buff
     }
 
     fn _remove_old_output(&self, output: &Path) {
         // Configure the filesystem (files and folders)
-        info!(self.flog, "Removing previous objectives directory"); 
+        info!(self.flog, "Removing previous objectives directory");
         let _ = fs::remove_dir_all(output).or_else(|err: io::Error| {
             warn!(self.flog, "Error removing output dir: {:?}", err);
             Err("no worries")
@@ -535,19 +587,15 @@ impl MFuzzer {
     /// - relocate_code: U-Boot relocates, the destination is its 3rd argument (a2)
     /// - board_init_r: U-Boot reached it without relocating, the offset is 0
     /// Must be called right after the emulator is created, before any other symbol is resolved.
-    fn _uboot_reloc_offset(&self, qemu: Qemu) -> GuestAddr {
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).unwrap();
-        let start = resolve_uboot_symbol(&elf, "_start", 0);
-        let relocate_code = resolve_uboot_symbol(&elf, "relocate_code", 0);
-        let board_init_r = resolve_uboot_symbol(&elf, "board_init_r", 0);
+    fn _relocate(&mut self, qemu: Qemu) {
+        self.reloc_offset = 0;
+        let start = self.symbol("_start");
+        let relocate_code = self.symbol("relocate_code");
+        let board_init_r = self.symbol("board_init_r");
 
         qemu.set_breakpoint(relocate_code);
         qemu.set_breakpoint(board_init_r);
-        let reloc_offset = unsafe {
+        self.reloc_offset = unsafe {
             match qemu.run() {
                 Ok(QemuExitReason::Breakpoint(addr)) if addr == relocate_code => {
                     let relocaddr = qemu.read_reg(Regs::A2).expect("Could not read the relocate_code destination") as GuestAddr;
@@ -560,176 +608,200 @@ impl MFuzzer {
         qemu.remove_breakpoint(relocate_code);
         qemu.remove_breakpoint(board_init_r);
 
-        info!(self.flog, "U-Boot relocation offset: {reloc_offset:#x} (_start @ {:#x})", start.wrapping_add(reloc_offset));
-        reloc_offset
+        info!(self.flog, "U-Boot relocation offset: {:#x} (_start @ {:#x})", self.reloc_offset, start.wrapping_add(self.reloc_offset));
     }
 
     fn _qemu_break_on_symbol(&self, qemu: Qemu, stop_symbol: &str) {
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).unwrap();
-        let cli_loop_breakpoint = resolve_uboot_symbol(&elf, stop_symbol, self.reloc_offset);
-        info!(self.flog, "cli_loop @ {cli_loop_breakpoint:#x}");
-        qemu.set_breakpoint(cli_loop_breakpoint);
-        unsafe {
-            // The breakpoint eventually will be hit and thiw will be the right time to create a snapshot
-            match qemu.run() {
-                Ok(QemuExitReason::Breakpoint(addr)) => {
-                    info!(self.flog, "Breakpoint hit: {:?}", addr);
-                }
-                Err(e) => {
-                    warn!(self.flog, "Unexpected QEMU exit: {:?}", e);
-                    panic!("Unexpected QEMU exit.");
-                },
-                _ => {
-                    panic!("Unknown error in QEMU run");
-                }
-            }
+        let breakpoint = self.symbol(stop_symbol);
+        info!(self.flog, "{stop_symbol} @ {breakpoint:#x}");
+        qemu.set_breakpoint(breakpoint);
+        // The breakpoint eventually will be hit and this will be the right time to create a snapshot
+        match unsafe { qemu.run() } {
+            Ok(QemuExitReason::Breakpoint(addr)) => info!(self.flog, "Breakpoint hit: {:?}", addr),
+            r => panic!("Unexpected QEMU exit: {:?}", r),
         }
-        qemu.remove_breakpoint(cli_loop_breakpoint);
+        qemu.remove_breakpoint(breakpoint);
     }
 
-    fn _set_exit_ok_breakpoint(&self, qemu: Qemu, symbols_list: &[String]) -> HashMap<GuestAddr, String> {
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).unwrap();
-        let mut breakpoints: HashMap<GuestAddr, String> = HashMap::new();
-        for symbol in symbols_list {
-            let breakpoint_address = resolve_uboot_symbol(&elf, symbol, self.reloc_offset);
-            info!(self.flog, "exit_ok_breakpoint @ {breakpoint_address:#x}");
-            qemu.set_breakpoint(breakpoint_address);
-            breakpoints.insert(breakpoint_address, symbol.to_string());
-        }
-        breakpoints
+    fn _set_exit_breakpoints(&mut self, qemu: Qemu) {
+        let symbols = self.breakpoints.exit_ok.iter().map(|symbol| (symbol, ExitKind::Ok))
+            .chain(self.breakpoints.crash.iter().map(|symbol| (symbol, ExitKind::Crash)));
+        self.exits = symbols.map(|(symbol, kind)| {
+            let address = self.symbol(symbol);
+            info!(self.flog, "{kind:?} breakpoint {symbol} @ {address:#x}");
+            qemu.set_breakpoint(address);
+            (address, (symbol.clone(), kind))
+        }).collect();
     }
 
-    fn _set_exit_crash_breakpoint(&self, qemu: Qemu, symbols_list: &[String]) -> HashMap<GuestAddr, String> {
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).unwrap();
-        let mut breakpoints: HashMap<GuestAddr, String> = HashMap::new();
-        for symbol in symbols_list {
-            let breakpoint_address = resolve_uboot_symbol(&elf, symbol, self.reloc_offset);
-            info!(self.flog, "crash_breakpoint @ {breakpoint_address:#x}");
-            qemu.set_breakpoint(breakpoint_address);
-            breakpoints.insert(breakpoint_address, symbol.to_string());
-        }
-        breakpoints
-    }
-
-    fn _qemu_run(qemu: Qemu, crash_breakpoints: HashMap<GuestAddr, String>, ok_breakpoints: HashMap<GuestAddr, String>) -> (ExitKind, String, Option<BreakpointHit>) {
-        let mut _ret_exit = ExitKind::Ok;
-        let mut _breakpoint = None;
-        let mut _exit_reason = String::new();
-        unsafe {
-            match qemu.run() {
-                Ok(QemuExitReason::Breakpoint(_b)) => { 
-                    let mut name = None;
-                    if crash_breakpoints.contains_key(&_b) {
-                        _ret_exit = ExitKind::Crash;
-                        name = crash_breakpoints.get(&_b).cloned();
-                    } else if ok_breakpoints.contains_key(&_b)  {
-                        _ret_exit = ExitKind::Ok;
-                        name = ok_breakpoints.get(&_b).cloned();
-                    } else {
-                        _ret_exit = ExitKind::Ok;
-                    }
-                    _breakpoint = Some(BreakpointHit { address: _b as u64, name });
-                    _exit_reason = String::from("QemuExitReason::Breakpoint");
-                },
-                Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(
-                    Signal::SigInterrupt,
-                ))) => process::abort(),
-                Ok(QemuExitReason::Crash) => {
-                    _ret_exit = ExitKind::Crash;
-                    _exit_reason = String::from("QemuExitReason::Crash");
-                },
-                Ok(QemuExitReason::SyncExit) => {
-                    _ret_exit = ExitKind::Ok;
-                    _exit_reason = String::from("QemuExitReason::SyncExit");
-                },
-                Ok(QemuExitReason::Timeout) => {
-                    _ret_exit = ExitKind::Timeout;
-                    _exit_reason = String::from("QemuExitReason::Timeout");
-                },
-                Err(_e) => {
-                    _ret_exit = ExitKind::Crash;
-                    _exit_reason = String::from("QemuExitReason::Crash");
-                },
-                _ => {
-                    _ret_exit = ExitKind::Ok;
-                    _exit_reason = String::from("UNKNOWN");
-                } 
-            }       
-            return (_ret_exit, _exit_reason, _breakpoint)
+    fn _qemu_run(&self, qemu: Qemu) -> (ExitKind, String, Option<BreakpointHit>) {
+        let result = |kind, reason: &str| (kind, String::from(reason), None);
+        match unsafe { qemu.run() } {
+            Ok(QemuExitReason::Breakpoint(address)) => {
+                // Breakpoints that are not exit ok or crash ones (none at the moment) are normal exits
+                let exit = self.exits.get(&address);
+                let breakpoint = BreakpointHit { address: address as u64, name: exit.map(|(name, _)| name.clone()) };
+                (exit.map_or(ExitKind::Ok, |(_, kind)| *kind), String::from("QemuExitReason::Breakpoint"), Some(breakpoint))
+            },
+            Ok(QemuExitReason::End(QemuShutdownCause::HostSignal(Signal::SigInterrupt))) => process::abort(),
+            Ok(QemuExitReason::Crash) | Err(_) => result(ExitKind::Crash, "QemuExitReason::Crash"),
+            Ok(QemuExitReason::SyncExit) => result(ExitKind::Ok, "QemuExitReason::SyncExit"),
+            Ok(QemuExitReason::Timeout) => result(ExitKind::Timeout, "QemuExitReason::Timeout"),
+            _ => result(ExitKind::Ok, "UNKNOWN"),
         }
     }
 
     // ------------------------------------------------------------------------------- End of util functions -------------------------------------------------------------------------------
 
-    pub fn evaluate_uart_input(&mut self, input_to_evaluate: &Path) {
-        info!(self.flog, "Evaluate U-BOOT UART input"); 
-        // ----------------------------------------------------
+    /// Run a fuzzing campaign on the UART input, or on the FIT image when `fit` is given
+    pub fn fuzz(&mut self, fit: Option<&FitImages>, input: &Path, output: &Path) {
+        info!(self.flog, "Fuzzing U-BOOT {}", if fit.is_some() { "FIT" } else { "UART" });
+        let timeout = Duration::from_millis(self.timeout);
+        let cores = Cores::from_cmdline(if fit.is_some() { "1" } else { "0" }).unwrap();
+        self._remove_old_output(output);
+
+        let start_time = Instant::now();
+        // Create the execution client
+        let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
+            // Observes the code block limits of the current fuzzing state. The more code blocks are run the more
+            // edges have been observed
+            let mut edges_observer = create_edges_observer();
+            let emulator_modules = tuple_list!(
+                StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
+                CmpLogModule::default(),
+            );
+            let time_observer = TimeObserver::new("time");
+            let cmplog_observer = CmpLogObserver::new("cmplog", true);
+
+            // Feedback to rate the interestingness of an input
+            let mut feedback = feedback_or!(
+                MaxMapFeedback::new(&edges_observer),
+                TimeFeedback::new(&time_observer),
+                // Timeouts are only interesting on the FIT image
+                feedback_and_fast!(ConstFeedback::new(fit.is_some()), TimeoutFeedback::new()),
+                // Attaches the FIT image offset that the input was run at, to the new testcase (FIT only)
+                FitOffsetFeedback,
+                // Attaches how the execution ended (breakpoint hit, elapsed time) to the new testcase
+                ExecutionInfoFeedback
+            );
+            // A feedback to choose if an input is a solution or not
+            let mut objective = feedback_or_fast!(CrashFeedback::new(), FitOffsetFeedback, ExecutionInfoFeedback);
+
+            let (emu, target, snap) = self.boot(emulator_modules, fit);
+
+            let mut harness =
+                |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+                // The FIT field is also kept in LastFitOffsetMeta, for FitOffsetFeedback to attach it to the testcase
+                let (exit_kind, exit_reason, breakpoint) = self.execute(emulator.qemu(), snap, &target, input.as_ref(), b'\r',
+                    |fit_image| fit_offset_for_execution(state, fit_image, input));
+                // For ExecutionInfoFeedback to attach it to the testcase, if the input becomes one
+                state.add_metadata(LastExecutionMeta {
+                    info: ExecutionInfo { exit_reason, breakpoint, elapsed_time: start_time.elapsed() }
+                });
+                exit_kind
+            };
+
+            let mut state = StdState::new(
+                StdRand::with_seed(current_nanos()),
+                // Corpus that will be evolved, in memory for performance and on disk for later runs
+                InMemoryOnDiskCorpus::new(output.join("corpus")).expect("No corpus dir"),
+                // Corpus in which we store solutions (crashes), on disk so the user can get them after stopping the fuzzer
+                InMemoryOnDiskCorpus::new(output.join("crashes")).expect("No crashes dir"),
+                &mut feedback,
+                &mut objective,
+            ).unwrap();
+
+            // A minimization+queue policy to get testcasess from the corpus
+            let scheduler = IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
+            let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
+
+            let calibration_feedback = MaxMapFeedback::new(&edges_observer);
+            let mut stages = tuple_list!(
+                CalibrationStage::new(&calibration_feedback),
+                ShadowTracingStage::new(),
+                StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(I2SRandReplaceBinonly::new()))),
+                // Havoc mutations are an AFL++ defined type of mutations (bit flips, byte increments, ...)
+                StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations())),
+            );
+
+            let mut executor = QemuExecutor::new(
+                emu,
+                &mut harness,
+                tuple_list!(edges_observer, time_observer),
+                &mut fuzzer,
+                &mut state,
+                &mut mgr,
+                timeout,
+            ).expect("Failed to create QemuExecutor");
+            executor.break_on_timeout();
+            let mut executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
+
+            if state.must_load_initial_inputs() {
+                state
+                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &[input.to_path_buf()])
+                    .expect("Failed to load initial corpus");
+                debug!(self.flog, "We imported {} inputs from disk.", state.corpus().count());
+            }
+
+            fuzzer
+                .fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)
+                .expect("Oh shit");
+            Ok(())
+        };
+
+        match Launcher::builder()
+            .shmem_provider(UnixShMemProvider::new().expect("Failed to init shared memory"))
+            .broker_port(BROKER_PORT)
+            .configuration(EventConfig::from_build_id())
+            .monitor(MultiMonitor::new(|s| println!("{s}")))
+            .run_client(&mut run_client)
+            .cores(&cores)
+            .build()
+            .launch()
+        {
+            Ok(()) => (),
+            Err(Error::ShuttingDown) => debug!(self.flog, "Fuzzing stopped by user. Good bye."),
+            Err(err) => panic!("Failed to run launcher: {err:?}"),
+        }
+    }
+
+    /// Run one input on the UART, or on the FIT image when `fit` is given: the FIT image, and the offset
+    /// and length of the field to write the input to
+    pub fn evaluate(&mut self, fit: Option<(&FitImages, usize, usize)>, input_to_evaluate: &Path) {
+        info!(self.flog, "Evaluate U-BOOT {} input", if fit.is_some() { "FIT" } else { "UART" });
         let timeout = Duration::from_millis(self.timeout);
 
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).map_err(|_| format!("U-Boot ELF {} not found", self.kernel.display())).unwrap();
-        // Set a breakpoint to memory bugs found with KAsan
-        
-        let mut emu_edges_observer  = create_edges_observer();
-
+        let mut emu_edges_observer = create_edges_observer();
         let emulator_modules = tuple_list!(
             StdEdgeCoverageModule::builder().map_observer(emu_edges_observer.as_mut()).build().expect("Could not create modules"),
             CmpLogModule::default(),
         );
-        let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
-        let qemu = emu.qemu();
-        self.reloc_offset = self._uboot_reloc_offset(qemu);
-        // The input buffer was relocated with the rest of U-Boot's data
-        let libafl_fuzz_input_address = resolve_uboot_symbol(&elf, "LIBAFL_FUZZ_INPUT_INTERNAL", self.reloc_offset);
-        info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
-        
-        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, &self.breakpoints.exit_ok);
-        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, &self.breakpoints.crash);
-        self._qemu_break_on_symbol(qemu, "cli_loop");
-        let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-            let qemu = emulator.qemu();
-            // create a temp buffer with the input
-            let mut new_byte_in = input.clone();
+        let (emu, target, snap) = self.boot(emulator_modules, fit.map(|(images, _, _)| images));
 
-            let mut _ret_exit: ExitKind = ExitKind::Ok;
-            new_byte_in.extend([13].iter());
-            let input_bytes = new_byte_in.target_bytes();
-            let buf = input_bytes.to_slice();
-            info!(self.flog, "{}", format!("Writing {:?}", buf ).as_str());
-            match qemu.write_mem(libafl_fuzz_input_address, buf) {
-                Err(_e) => {
-                    process::abort();
-                },
-                _ => {}
-            };
-
-            
-            let (ret, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-            info!(self.flog, "Exit reason @ {exit_reason}, breakpoint: {breakpoint:x?}");
-            ret
+        // The field to write the input to. Its kind comes from the parsed FIT image
+        let field = match (&target, fit) {
+            (Target::Fit(fit_image), Some((_, offset, length))) => match fit_image.get_offs().iter().find(|field| field.offset == offset) {
+                Some(field) => Some(OffsetInfo { length, ..field.clone() }),
+                None => {
+                    error!(self.flog, "Offset {:#x} is not a field of the FIT image. Fields: {:x?}", offset, fit_image.get_offs());
+                    return;
+                }
+            },
+            _ => None,
         };
 
-        let mut feedback = feedback_or!(
-            TimeoutFeedback::new()
-        );
+        let mut harness =
+            |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
+            info!(self.flog, "Writing {:?}", input.as_ref() as &[u8]);
+            let (exit_kind, exit_reason, breakpoint) = self.execute(emulator.qemu(), snap, &target, input.as_ref(), b'\r',
+                |_| field.clone().expect("FIT input without a field"));
+            info!(self.flog, "Exit reason @ {exit_reason}, breakpoint: {breakpoint:x?}");
+            exit_kind
+        };
+
+        let mut feedback = feedback_or!(TimeoutFeedback::new());
         // Objectives in the LibAFL universe, is th set of conditions that make an execution a crash
         let mut objective = feedback_or_fast!(CrashFeedback::new());
-        // The execution estate
         let mut state = StdState::new(
                 StdRand::with_seed(current_nanos()),
                 InMemoryCorpus::new(),
@@ -738,13 +810,8 @@ impl MFuzzer {
                 &mut objective)
             .unwrap();
         let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
-        let mon = SimpleMonitor::new(|s| println!("{s}"));
-
-        // The event manager handle the various events generated during the fuzzing loop
-        // such as the notification of the addition of a new item to the corpus
-        let mut mgr = SimpleEventManager::new(mon);
+        let mut mgr = SimpleEventManager::new(SimpleMonitor::new(|s| println!("{s}")));
         let edges_observer = HitcountsMapObserver::new(unsafe { std_edges_map_observer("edges") }).track_indices();
-        // Create a QEMU executor
         let mut executor = QemuExecutor::new(
             emu,
             &mut harness,
@@ -754,343 +821,15 @@ impl MFuzzer {
             &mut mgr,
             timeout,
         ).expect("Failed to create QemuExecutor");
-            
         executor.break_on_timeout();
 
-        let  _ = match fs::OpenOptions::new().read(true).open(input_to_evaluate) {
-            Ok(mut input_file) => {
-                let mut input_bytes: Vec<_> = vec![];
-                input_file.read_to_end(&mut input_bytes).unwrap();
-                let _ = fuzzer.evaluate_input(&mut state,&mut executor,  &mut mgr, &BytesInput::new(input_bytes)).unwrap();
+        match fs::read(input_to_evaluate) {
+            Ok(input_bytes) => {
+                fuzzer.evaluate_input(&mut state, &mut executor, &mut mgr, &BytesInput::new(input_bytes)).unwrap();
             },
-            Err(_er) => {
-                error!(self.flog, "Error opening file {:?}: {:?}", input_to_evaluate, _er);
-            }
-        };
-    }
-
-    // -------------------------------------------------------------------------------------------
-    pub fn fuzz_uart(&mut self, input: &Path, output: &Path) {
-        info!(self.flog, "Fuzzing U-BOOT UART parser"); 
-        // ----------------------------------------------------
-        // Prepare the files and folders that will be needed later
-        let timeout = Duration::from_millis(self.timeout);
-        let _to = self.timeout.clone();
-        info!(self.flog, "Timeout @ {_to:?}");
-        let cores = Cores::from_cmdline("0").unwrap();
-        // ----------------------------------------------------
-        self._remove_old_output(output);
-        let shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
-
-        // ----------------------------------------------------
-        // Load the U-BOOT binary
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).unwrap();
-
-        // Set a breakpoint to memory bugs found with KAsan
-        // ----------------------------------------------------
-
-        let start_time = Instant::now();
-        // Prepare the execution client
-        let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {    
-            // Observes the code block limits of the current fuzzing state. The more code blocks are run the more
-            // adges have been observed
-            let mut edges_observer = create_edges_observer();
-            // Modules to be laoded in the emulator
-            let emulator_modules = tuple_list!(
-                StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
-                CmpLogModule::default(),
-            );
-            // The time observer
-            let time_observer = TimeObserver::new("time");
-
-            // Feedback in the universe of LibAFL, is the set of conditions that make an execution interesting
-            let mut feedback = feedback_or!(
-                MaxMapFeedback::new(&edges_observer),
-                TimeFeedback::new(&time_observer),
-                // TimeoutFeedback::new()
-                // Attaches how the execution ended (breakpoint hit, elapsed time) to the new testcase
-                ExecutionInfoFeedback
-            );
-
-            // Objectives in the LibAFL universe, is the set of conditions that make an execution a crash
-            let mut objective = feedback_or_fast!(CrashFeedback::new(), ExecutionInfoFeedback);
-
-            // create the emulator
-            let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
-            let qemu = emu.qemu();
-            self.reloc_offset = self._uboot_reloc_offset(qemu);
-            // The input buffer was relocated with the rest of U-Boot's data
-            let libafl_fuzz_input_address = resolve_uboot_symbol(&elf, "LIBAFL_FUZZ_INPUT_INTERNAL", self.reloc_offset);
-            info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
-            self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, &self.breakpoints.exit_ok);
-            info!(self.flog, "Ok breakpoints set: {:?}", self.ok_breakpoints);
-            self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, &self.breakpoints.crash);
-            info!(self.flog, "Crash breakpoints set: {:?}", self.crash_breakpoints);
-            self._qemu_break_on_symbol(qemu, "cli_loop");
-
-            let snap = qemu.create_fast_snapshot(true);
-
-            // Save the snapshot
-            // qemu.save_snapshot("uboot_snapshot", true);
-            // Here is the harness, the code that will handle the input for every execution
-            let mut harness = |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-                let qemu = emulator.qemu();
-                // create a temp buffer with the input
-                let mut new_byte_in = input.clone();
-
-                // add the next line (\n) character at the end of the input. This is combined with the 
-                // libafl code that was added to U-BOOt to handle the input:
-                // Here is the code itself that handles the input. It check s whether the previous character 
-                // is a new line. If it is a new line and the program does not have crashed, then the execution
-                // is considered ok and we finally exit.
-                //
-                //        int libafl_get_next_buffer_char(void)
-                //        {
-                //            char _r = LIBAFL_FUZZ_INPUT_INTERNAL[LIBAFL_FUZZ_INPUT_INTERNAL_COUNTER++];
-                //            if(LIBAFL_PREVIOUS_CHAR == 10) {
-                //                libafl_exit_ok();
-                //                return -1;
-                //            }
-                //            LIBAFL_PREVIOUS_CHAR = _r;
-                //            return (int)_r;
-                //        }
-                //
-                new_byte_in.extend([13].iter());
-                let input_bytes = new_byte_in.target_bytes();
-                let buf = input_bytes.to_slice();
-                // run the input
-                unsafe {
-                    match qemu.write_mem(libafl_fuzz_input_address, buf) {
-                        Err(_e) => {
-                            process::abort();
-                        },
-                        _ => {}
-                    };
-                    let (_ret_exit, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-                    qemu.restore_fast_snapshot(snap);
-                    // For ExecutionInfoFeedback to attach it to the testcase, if the input becomes one
-                    state.add_metadata(LastExecutionMeta {
-                        info: ExecutionInfo { exit_reason, breakpoint, elapsed_time: start_time.elapsed() }
-                    });
-                    _ret_exit
-                }
-            };
-           
-            let corpus_dir = output.join("corpus");
-            let crashes_dir = output.join("crashes");
-            // The execution estate
-            let mut state = StdState::new(
-                // RNG
-                StdRand::with_seed(current_nanos()),
-                // Corpus that will be evolved, we keep it in memory for performance
-                OnDiskCorpus::new(corpus_dir.clone()).expect("No corpus dir"),
-                // Corpus in which we store solutions (crashes in this example),
-                // on disk so the user can get them after stopping the fuzzer
-                OnDiskCorpus::new(crashes_dir.clone()).expect("No crashes dir"),
-                // States of the feedbacks.
-                // The feedbacks can report the data that should persist in the State.
-                &mut feedback,
-                // Same for objective feedbacks
-                &mut objective)
-            .unwrap();
-            // A minimization+queue policy to get testcasess from the corpus
-            let scheduler =
-                IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
-            // A fuzzer with feedbacks and a corpus scheduler
-            let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-            // -------------------------------------------------------------------------------
-            // Below we specify the stages that process the input after each execution
-            // Setup a havoc mutator with a mutational stage. Havoc mutations are an AFL+ defined type of mutations. 
-            // Some of those are:
-            //      BitFlipMutator,
-            //      ByteFlipMutator,
-            //      ByteIncMutator,
-            //      ByteDecMutator,
-            //      ByteNegMutator,
-            let havoc_mutator = StdMutationalStage::new(
-                HavocScheduledMutator::new(havoc_mutations())
-            );
-
-            let i2s_mutator = StdMutationalStage::new(
-                HavocScheduledMutator::new(tuple_list!(I2SRandReplaceBinonly::new()))
-            );
-
-            let tracing = ShadowTracingStage::new();
-            // Create an observation channel to keep track of the cmp operations
-            let cmplog_observer = CmpLogObserver::new("cmplog_obs", true);
-
-            
-            let calibration_feedback = MaxMapFeedback::new(&edges_observer);
-
-            // Create a QEMU executor
-            let mut executor = QemuExecutor::new(
-                emu,
-                &mut harness,
-                tuple_list!(edges_observer, time_observer), // cmpredqueelog_observer
-                &mut fuzzer,
-                &mut state,
-                &mut mgr,
-                timeout,
-            ).expect("Failed to create QemuExecutor");
-            
-            executor.break_on_timeout();
-
-            let mut shadow_executor = ShadowExecutor::new(executor, tuple_list!(cmplog_observer));
-            let mut stages = tuple_list!(
-                CalibrationStage::new(&calibration_feedback),
-                tracing,
-                // colorization,
-                i2s_mutator,
-                havoc_mutator
-            );  
-
-            if state.must_load_initial_inputs() {
-                state
-                    .load_initial_inputs(&mut fuzzer, &mut shadow_executor, &mut mgr, &[input.to_path_buf()])
-                    .unwrap_or_else(|_| {
-                        println!("Failed to load initial corpus.");
-                        process::exit(0);
-                    });
-            }
-
-            fuzzer
-                .fuzz_loop(&mut stages, &mut shadow_executor, &mut state, &mut mgr)
-                .expect("Oh shit");               
-            Ok(())
-        };
-        let mon = MultiMonitor::new(|s| println!("{s}"));
-        match Launcher::builder()
-            .shmem_provider(shm_provider)
-            .broker_port(BROKER_PORT)
-            .configuration(EventConfig::from_build_id())
-            .monitor(mon)
-            .run_client(&mut run_client)
-            .cores(&cores)
-            .build()
-            .launch() {
-
-            Ok(()) => (),
-
-            Err(Error::ShuttingDown) => debug!(self.flog, "Fuzzing stopped by user. Good bye."),
-
-            Err(err) => panic!("Failed to run launcher: {err:?}"),
+            Err(e) => error!(self.flog, "Error opening file {:?}: {:?}", input_to_evaluate, e),
         }
     }
-
-    pub fn coverage_dump_uart(&mut self, corpus_dir: &Path) {
-        info!(self.flog, "Dump U-BOOT UART coverage");
-
-        let timeout = Duration::from_millis(self.timeout);
-        // ----------------------------------------------------
-
-        // Load the U-BOOT binary
-        let mut elf_buffer = Vec::new();
-        let elf = EasyElf::from_file(
-            &self.kernel,
-            &mut elf_buffer,
-        ).unwrap();
-
-        // Set a breakpoint to memory bugs found with KAsan
-
-        // ----------------------------------------------------
-
-        let mut feedback = ();
-        let mut objective = ();
-
-        // ----------------------------------------------------
-        info!(self.flog, "Creating State");
-        let mut state = StdState::new(
-            StdRand::new(),
-            InMemoryCorpus::new(),
-            InMemoryCorpus::new(),
-            &mut feedback,
-            &mut objective,
-        )
-        .unwrap();
-
-        // --------------------------------------------------------------------------------- Load inputs into fuzzer memory
-        for testcase in self._load_campaign_corpus(corpus_dir) {
-            state.corpus_mut().add(testcase).unwrap();
-        }
-        // -----------------------------------------------------------------------------------------------------------------
-        state.add_metadata(ReplayRestarterMetadata::new());
-        let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
-
-        let mut edges_observer = create_edges_observer();
-        // Modules to be laoded in the emulator
-        let emulator_modules = tuple_list!(
-            StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
-            CallTracerModule::new(StdAddressFilter::default(), ())
-        );
-        let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
-
-        let qemu = emu.qemu();
-        self.reloc_offset = self._uboot_reloc_offset(qemu);
-        // The input buffer was relocated with the rest of U-Boot's data
-        let libafl_fuzz_input_address = resolve_uboot_symbol(&elf, "LIBAFL_FUZZ_INPUT_INTERNAL", self.reloc_offset);
-        info!(self.flog, "libafl_fuzz_input_address @ {libafl_fuzz_input_address:#x}");
-
-        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, &self.breakpoints.exit_ok);
-        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, &self.breakpoints.crash);
-        self._qemu_break_on_symbol(qemu, "cli_loop");
-
-        let snap = qemu.create_fast_snapshot(true);        
-        let mut harness =
-            |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-            let qemu = emulator.qemu();
-                // create a temp buffer with the input
-            let mut new_byte_in = input.clone();
-
-            let mut _ret_exit: ExitKind = ExitKind::Ok;
-
-            new_byte_in.extend([10].iter());
-            let input_bytes = new_byte_in.target_bytes();
-            let buf = input_bytes.to_slice();
-
-            info!(self.flog, "Input buf: {:?}", String::from_utf8_lossy(buf));
-            unsafe {
-                match qemu.write_mem(libafl_fuzz_input_address, buf) {
-                    Err(_e) => {
-                        process::abort();
-                    },
-                    _ => {}
-                };
-                let (_ret_exit, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-                qemu.restore_fast_snapshot(snap);
-                _ret_exit
-            }
-        };
-        
-        let mut mgr = NopEventManager::new();
-        let mut executor = QemuExecutor::new(
-            emu,
-            &mut harness,
-            tuple_list!(edges_observer),
-            &mut fuzzer,
-            &mut state,
-            &mut mgr,
-            timeout,
-        )
-        .expect("Failed to create QemuExecutor");
-        executor.break_on_timeout();
-        // let mut executor = ShadowExecutor::new(executor,());
-
-        if fs::exists("./dump_coverage_dir").unwrap() {
-            fs::remove_dir_all("./dump_coverage_dir").unwrap();
-        }
-        fs::create_dir("./dump_coverage_dir").unwrap();
-        let _dump_coverage_dir = Some(PathBuf::from("./dump_coverage_dir"));
-
-        let mut stage = ReplayStage::with_hook(EdgeCoverageDumpHook::new(self.slog.clone(), self.flog.clone(), _dump_coverage_dir));
-        stage
-            .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
-            .unwrap();
-    }
-
 
     /// Load the testcases of a previous campaign, together with the metadata the corpus stored next to them
     /// (FIT field, execution info). The corpus writes a `.<input>_<n>.metadata` file every time the same input
@@ -1133,16 +872,13 @@ impl MFuzzer {
         testcases
     }
 
-    pub fn coverage_dump_fit(&mut self, images: &FitImages, corpus_dir: &Path) {
-        info!(self.flog, "Dump U-BOOT FIT coverage");
-
+    /// Replay the corpus of a UART campaign, or of a FIT campaign when `fit` is given, and dump the coverage of every testcase
+    pub fn coverage_dump(&mut self, fit: Option<&FitImages>, corpus_dir: &Path) {
+        info!(self.flog, "Dump U-BOOT {} coverage", if fit.is_some() { "FIT" } else { "UART" });
         let timeout = Duration::from_millis(self.timeout);
-
 
         let mut feedback = ();
         let mut objective = ();
-
-        info!(self.flog, "Creating State");
         let mut state = StdState::new(
             StdRand::new(),
             InMemoryCorpus::new(),
@@ -1151,56 +887,32 @@ impl MFuzzer {
             &mut objective,
         )
         .unwrap();
-
         for testcase in self._load_campaign_corpus(corpus_dir) {
             state.corpus_mut().add(testcase).unwrap();
         }
         state.add_metadata(ReplayRestarterMetadata::new());
         let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
-        
+
         let mut edges_observer = create_edges_observer();
-        // Modules to be laoded in the emulator
         let emulator_modules = tuple_list!(
             StdEdgeCoverageModule::builder().map_observer(edges_observer.as_mut()).build().expect("Could not create modules"),
             CallTracerModule::new(StdAddressFilter::default(), ())
         );
-        let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
+        let (emu, target, snap) = self.boot(emulator_modules, fit);
 
-        let qemu = emu.qemu();
-        self.reloc_offset = self._uboot_reloc_offset(qemu);
-        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, &self.breakpoints.exit_ok);
-        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, &self.breakpoints.crash);
-        
-        self._qemu_break_on_symbol(qemu, "do_bootm");
-
-        info!(self.flog, "Loading FIT image to emulator");
-        let fit_image_buff = self._load_fit_image_with_external_data(qemu, images);
-        let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
-
-        let snap = qemu.create_fast_snapshot(true);
         let mut harness =
             |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-            let qemu = emulator.qemu();
-            let new_byte_in = input.clone();
-
-            let target = new_byte_in.target_bytes();
-            let buf = target.to_slice();
-
-            // Replay the input at the offset it was recorded with in its metadata
-            let fit_offset = current_testcase_fit_offset(state).unwrap_or_else(|| {
-                warn!(self.flog, "No FIT offset recorded for the replayed input, selecting a random one");
-                select_fit_offset_and_len(state, &fit_image)
-            });
-
-            debug!(self.flog, "Input buf: {:?} at offset {:?}", String::from_utf8_lossy(buf), fit_offset);
-            inject_fit_input(qemu, &fit_image_buff, &fit_offset, buf);
-            unsafe {
-                let (_ret_exit, _, _) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-                qemu.restore_fast_snapshot(snap);
-                _ret_exit
-            }
+            debug!(self.flog, "Input buf: {:?}", String::from_utf8_lossy(input.as_ref()));
+            // Replay the FIT input at the offset it was recorded with in its metadata.
+            // UART inputs end with '\n' here, while fuzzing ends them with '\r'
+            self.execute(emulator.qemu(), snap, &target, input.as_ref(), b'\n', |fit_image| {
+                current_testcase_fit_offset(state).unwrap_or_else(|| {
+                    warn!(self.flog, "No FIT offset recorded for the replayed input, selecting a random one");
+                    select_fit_offset_and_len(state, fit_image)
+                })
+            }).0
         };
-        
+
         let mut mgr = NopEventManager::new();
         let mut executor = QemuExecutor::new(
             emu,
@@ -1213,297 +925,18 @@ impl MFuzzer {
         )
         .expect("Failed to create QemuExecutor");
         executor.break_on_timeout();
-        // let mut executor = ShadowExecutor::new(executor,());
 
         if fs::exists("./dump_coverage_dir").unwrap() {
             fs::remove_dir_all("./dump_coverage_dir").unwrap();
         }
         fs::create_dir("./dump_coverage_dir").unwrap();
-        let _dump_coverage_dir = Some(PathBuf::from("./dump_coverage_dir"));
+        let dump_coverage_dir = Some(PathBuf::from("./dump_coverage_dir"));
 
-        let mut stage = ReplayStage::with_hook(EdgeCoverageDumpHook::new(self.slog.clone(), self.flog.clone(), _dump_coverage_dir));
+        let mut stage = ReplayStage::with_hook(EdgeCoverageDumpHook::new(self.slog.clone(), self.flog.clone(), dump_coverage_dir));
         stage
             .perform(&mut fuzzer, &mut executor, &mut state, &mut mgr)
             .unwrap();
     }
-
-    // -------------------------------------------------------------------------------------------
-    pub fn fuzz_fit_image(&mut self, images: &FitImages, input: &Path, output: &Path) {
-        info!(self.flog, "Fuzzing U-BOOT FIT"); 
-        // ---------------------------------------------------------------
-        let timeout = Duration::from_millis(self.timeout);
-        let cores = Cores::from_cmdline("1").unwrap();
-        // ---------------------------------------------------------------
-        self._remove_old_output(output);
-
-        let start_time = Instant::now();
-        // Create the execution client
-        let mut run_client = |_: Option<_>, mut mgr: LlmpRestartingEventManager<_, _, _, _, _>, _client_description: libafl::events::ClientDescription| {
-            // Observes the code block limits of the current fuzzing state. The more code blocks are run the more
-            // edges have been observed
-            let mut edges_observer = create_edges_observer();
-            // Setup the emulator modules
-            let emulator_modules = tuple_list!(
-                // DrCovModule::builder().path(cov_path).build(),
-                StdEdgeCoverageModule::builder()
-                    .map_observer(edges_observer.as_mut())
-                    .build().expect("Could not create modules"),
-                CmpLogModule::default(),
-            );
-
-            // Create an observation channel to keep track of the execution time
-            let time_observer = TimeObserver::new("time");
-            // Create an observation channel to keep tracl of the cmp operations
-            let cmplog_observer = CmpLogObserver::new("cmplog", true);
-            
-            // Feedback to rate the interestingness of an input
-            // This one is composed by two Feedbacks in OR
-            let mut feedback = feedback_or!(
-                // New maximization map feedback linked to the edges observer and the feedback state
-                MaxMapFeedback::new(&edges_observer),
-                // Time feedback, this one does not need a feedback state
-                TimeFeedback::new(&time_observer),
-                TimeoutFeedback::new(),
-                // Attaches the FIT image offset that the input was run at, to the new testcase
-                FitOffsetFeedback,
-                // Attaches how the execution ended (breakpoint hit, elapsed time) to the new testcase
-                ExecutionInfoFeedback
-            );
-            // A feedback to choose if an input is a solution or not
-            let mut objective = feedback_or_fast!(CrashFeedback::new(), FitOffsetFeedback, ExecutionInfoFeedback);
-
-            let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
-
-            let qemu = emu.qemu();
-            self.reloc_offset = self._uboot_reloc_offset(qemu);
-            self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, &self.breakpoints.exit_ok);
-            self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, &self.breakpoints.crash);
-            
-            self._qemu_break_on_symbol(qemu, "do_bootm");
-            // -----------------------------------------------------------------------------------------
-            // Load the image, and the data of its external images (kernel, fdt), in the emulator memory
-            let fit_image_buff = self._load_fit_image_with_external_data(qemu, images);
-            // Parse the node offsets once. Every execution picks a random one of them to insert its input at
-            let fit_image: FitImage = FitImage::new(&fit_image_buff).expect("Could not parse the FIT image");
-            info!(self.flog, "FIT image node offsets: {:x?}", fit_image.get_offs());
-            // -----------------------------------------------------------------------------------------
-
-            let snap = qemu.create_fast_snapshot(true);
-
-            let mut harness =
-                |emulator: &mut Emulator<_, _, _, _, _, _, _>, state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-                let qemu = emulator.qemu();
-                let new_byte_in = input.clone();
-
-                let target = new_byte_in.target_bytes();
-                let buf = target.to_slice();
-
-                // Also kept in LastFitOffsetMeta, for FitOffsetFeedback to attach the field to the testcase, if the input becomes one
-                let offset_info = fit_offset_for_execution(state, &fit_image, input);
-
-                inject_fit_input(qemu, &fit_image_buff, &offset_info, buf);
-                unsafe {
-                    let (_ret_exit, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-                    
-                    qemu.restore_fast_snapshot(snap);
-                    // For ExecutionInfoFeedback to attach it to the testcase, if the input becomes one
-                    state.add_metadata(LastExecutionMeta {
-                        info: ExecutionInfo { exit_reason, breakpoint, elapsed_time: start_time.elapsed() }
-                    });
-                    _ret_exit
-                }
-            };
-
-            let corpus_dir = output.join("corpus");
-            let crashes_dir = output.join("crashes");
-            // If not restarting, create a State from scratch
-            let mut state = StdState::new(
-                    // RNG
-                    StdRand::with_seed(current_nanos()),
-                    // Corpus that will be evolved, we keep it in memory for performance
-                     InMemoryOnDiskCorpus::new(corpus_dir.clone()).expect("No corpus dir"),
-                    // Corpus in which we store solutions (crashes in this example),
-                    // on disk so the user can get them after stopping the fuzzer
-                    InMemoryOnDiskCorpus::new(crashes_dir.clone()).expect("No crashes dir"),
-                    // States of the feedbacks.
-                    // The feedbacks can report the data that should persist in the State.
-                    &mut feedback,
-                    // Same for objective feedbacks
-                    &mut objective,
-                ).unwrap();
-
-            // A minimization+queue policy to get testcasess from the corpus
-            let scheduler =
-                IndexesLenTimeMinimizerScheduler::new(&edges_observer, QueueScheduler::new());
-
-            // A fuzzer with feedbacks and a corpus scheduler
-            let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-
-            let havoc_mutator = StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()));
-
-            let i2s_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
-                I2SRandReplaceBinonly::new()
-            )));
-
-            // Generates random inputs: for every execution a random (offset, length) pair of the FIT image
-            // is selected, the input is `length` random bytes and it is inserted at `offset`
-            // let rand_bytes_mutator = StdMutationalStage::new(HavocScheduledMutator::new(tuple_list!(
-            //     RandBytesMutator::new(|state: &mut StdState<_, _, _, _>| request_fit_offset_and_len(state, &fit_image))
-            // )));
-
-            let tracing = ShadowTracingStage::new();
-
-            let calibration_feedback = MaxMapFeedback::new(&edges_observer);
-            let mut stages = tuple_list!(
-                CalibrationStage::new(&calibration_feedback),
-                tracing,
-                // rand_bytes_mutator,
-                i2s_mutator,
-                havoc_mutator,
-            );
-            info!(self.flog, "Initializing monitor");
-
-            // Create a QEMU in-process executor
-            let mut executor = QemuExecutor::new(
-                emu,
-                &mut harness,
-                tuple_list!(edges_observer, time_observer),
-                &mut fuzzer,
-                &mut state,
-                &mut mgr,
-                timeout,
-            )
-            .expect("Failed to create QemuExecutor");
-        
-            executor.break_on_timeout();
-            let mut executor = ShadowExecutor::new(
-                executor,
-            tuple_list!(cmplog_observer));
-            
-
-            if state.must_load_initial_inputs() {
-                state
-                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &[input.to_path_buf()])
-                    .unwrap_or_else(|_| {
-                        process::abort();
-                    });
-                debug!(self.flog, "We imported {} inputs from disk.", state.corpus().count());
-            }
-
-            fuzzer
-                .fuzz_loop(&mut stages, &mut executor, &mut state, &mut mgr)
-                .expect("Oh shit");
-            Ok(())
-        };
-
-        match Launcher::builder()
-            .shmem_provider(UnixShMemProvider::new().expect("Failed to init shared memory"))
-            .broker_port(BROKER_PORT)
-            .configuration(EventConfig::from_build_id())
-            .monitor(MultiMonitor::new(|s| println!("{s}")))
-            .run_client(&mut run_client)
-            .cores(&cores)
-            .build()
-            .launch()
-        {
-            Ok(()) => (),
-            Err(Error::ShuttingDown) => debug!(self.flog, "Fuzzing stopped by user. Good bye."),
-            Err(err) => panic!("Failed to run launcher: {err:?}"),
-        }
-    }
-
-
-    pub fn evaluate_fit_input(&mut self, images: &FitImages, input_to_evaluate: &Path, offset: usize, legnth: usize) {
-        let timeout = Duration::from_millis(self.timeout);
-
-        // --------------------------------------------------------------------------------------------------------
-        let mut emu_edges_observer = create_edges_observer();
-        // Modules to be laoded in the emulator
-        let emulator_modules = tuple_list!(
-            StdEdgeCoverageModule::builder().map_observer(emu_edges_observer.as_mut()).build().expect("Could not create modules"),
-            CmpLogModule::default(),
-        );
-        let emu = create_emulator(emulator_modules, &self.kernel).expect("Could not create emulator");
-        let qemu = emu.qemu();
-        self.reloc_offset = self._uboot_reloc_offset(qemu);
-        self.ok_breakpoints = self._set_exit_ok_breakpoint(qemu, &self.breakpoints.exit_ok);
-        self.crash_breakpoints = self._set_exit_crash_breakpoint(qemu, &self.breakpoints.crash);
-        
-        self._qemu_break_on_symbol(qemu, "do_bootm");
-        // -----------------------------------------------------------------------------------------
-        info!(self.flog, "Loading FIT image to emulator");
-        let fit_image_buff = self._load_fit_image_with_external_data(qemu, images);
-        info!(self.flog, "Loading FIT image node offsets");
-        let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
-        // The field to write the input to. Its kind comes from the parsed FIT image
-        let offset_info = match fit_image.get_offs().iter().find(|field| field.offset == offset) {
-            Some(field) => OffsetInfo { length: legnth, ..field.clone() },
-            None => {
-                error!(self.flog, "Offset {:#x} is not a field of the FIT image. Fields: {:x?}", offset, fit_image.get_offs());
-                return;
-            }
-        };
-        // -----------------------------------------------------------------------------------------
-        let mut harness =
-            |emulator: &mut Emulator<_, _, _, _, _, _, _>, _state: &mut StdState<_,_,_,_>, input: &BytesInput| {
-            let qemu = emulator.qemu();
-            let new_byte_in = input.clone();
-            let mut _ret_exit: ExitKind = ExitKind::Ok;
-            let target = new_byte_in.target_bytes();
-            let buf = target.to_slice();
-            inject_fit_input(qemu, &fit_image_buff, &offset_info, buf);
-            let (_ret_exit, exit_reason, breakpoint) = MFuzzer::_qemu_run(qemu, self.crash_breakpoints.clone(), self.ok_breakpoints.clone());
-            info!(self.flog, "Exit reason @ {exit_reason}, breakpoint: {breakpoint:x?}");
-            _ret_exit
-        };
-        let mut feedback = feedback_or!(
-            TimeoutFeedback::new()
-        );
-        // Objectives in the LibAFL universe, is th set of conditions that make an execution a crash
-        let mut objective = feedback_or_fast!(CrashFeedback::new());
-        // The execution estate
-        let mut state = StdState::new(
-                StdRand::with_seed(current_nanos()),
-                InMemoryCorpus::new(),
-                InMemoryCorpus::new(),
-                &mut feedback,
-                &mut objective)
-            .unwrap();
-
-        let scheduler = QueueScheduler::new();
-        // A fuzzer with feedbacks and a corpus scheduler
-        let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-        let mon = SimpleMonitor::new(|s| println!("{s}"));
-
-        // The event manager handle the various events generated during the fuzzing loop
-        // such as the notification of the addition of a new item to the corpus
-        let mut mgr = SimpleEventManager::new(mon);
-        let edges_observer = HitcountsMapObserver::new(unsafe { std_edges_map_observer("edges") }).track_indices();
-        // Create a QEMU executor
-        let mut executor = QemuExecutor::new(
-            emu,
-            &mut harness,
-            tuple_list!(edges_observer),
-            &mut fuzzer,
-            &mut state,
-            &mut mgr,
-            timeout,
-        ).expect("Failed to create QemuExecutor");
-            
-        executor.break_on_timeout();
-        
-        let  _ = match fs::OpenOptions::new().read(true).open(input_to_evaluate) {
-            Ok(mut input_file) => {
-                let mut input_bytes: Vec<_> = vec![];
-                input_file.read_to_end(&mut input_bytes).unwrap();
-                let _ = fuzzer.evaluate_input(&mut state,&mut executor,  &mut mgr, &BytesInput::new(input_bytes)).unwrap();
-            },
-            Err(_er) => {
-                error!(self.flog, "Error opening file {:?}: {:?}", input_to_evaluate, _er);
-            }
-        };
-    }
-
 }
 
 #[cfg(test)]

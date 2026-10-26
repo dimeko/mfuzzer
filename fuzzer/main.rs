@@ -169,11 +169,11 @@ pub fn main() {
     let bp = config.breakpoints;
     let mfuzzer = |breakpoints| fuzzer::MFuzzer::new(slogger, flogger, cli.timeout, cli.kernel, breakpoints);
     match cli.command {
-        Commands::FuzzFIT { fit, input, output } => mfuzzer(bp.fuzz_fit).fuzz_fit_image(&fit, &input, &output),
-        Commands::FuzzUART { input, output } => mfuzzer(bp.fuzz_uart).fuzz_uart(&input, &output),
-        Commands::EvaluateUART { input } => mfuzzer(bp.evaluate_uart).evaluate_uart_input(&input),
-        Commands::EvaluateFIT { fit, input, offset, length } => mfuzzer(bp.evaluate_fit).evaluate_fit_input(&fit, &input, offset, length),
-        Commands::DumpCoverageFIT { fit, corpus_folder } => mfuzzer(bp.dump_coverage_fit).coverage_dump_fit(&fit, &corpus_folder),
-        Commands::DumpCoverageUART { corpus_folder } => mfuzzer(bp.dump_coverage_uart).coverage_dump_uart(&corpus_folder),
+        Commands::FuzzFIT { fit, input, output } => mfuzzer(bp.fuzz_fit).fuzz(Some(&fit), &input, &output),
+        Commands::FuzzUART { input, output } => mfuzzer(bp.fuzz_uart).fuzz(None, &input, &output),
+        Commands::EvaluateUART { input } => mfuzzer(bp.evaluate_uart).evaluate(None, &input),
+        Commands::EvaluateFIT { fit, input, offset, length } => mfuzzer(bp.evaluate_fit).evaluate(Some((&fit, offset, length)), &input),
+        Commands::DumpCoverageFIT { fit, corpus_folder } => mfuzzer(bp.dump_coverage_fit).coverage_dump(Some(&fit), &corpus_folder),
+        Commands::DumpCoverageUART { corpus_folder } => mfuzzer(bp.dump_coverage_uart).coverage_dump(None, &corpus_folder),
     }
 }

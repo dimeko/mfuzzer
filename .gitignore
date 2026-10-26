@@ -8,7 +8,8 @@ venv
 ./kasan.c
 notes.md
 kasan.c
-results/
+results*/
+results_random_offs*/
 __target__backup
 gitignore/
 mfuzzer.log

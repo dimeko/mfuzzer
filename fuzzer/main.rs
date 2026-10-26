@@ -12,7 +12,6 @@ use std::{fs::OpenOptions, path::{Path, PathBuf}};
 mod config;
 mod fuzzer;
 mod fit_parser;
-mod mutator;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 

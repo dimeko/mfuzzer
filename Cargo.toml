@@ -3,11 +3,12 @@ name = "mfuzzer"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name="mfuzzer"
+path = "fuzzer/main.rs"
+
 [profile.dev]
 panic = "abort"
-
-[features]
-default = ["libafl_qemu/riscv64", "libafl_qemu/systemmode"]
 
 [profile.release]
 panic = "abort"
@@ -15,15 +16,52 @@ lto = true
 codegen-units = 1
 opt-level = 3
 
+[features]
+default = [
+    "libafl_qemu/riscv64",
+    "libafl_qemu/systemmode",
+    "libafl_targets/sancov_pcguard_dump_cov",
+]
+
 [dependencies]
-clap = { version = "4.5.18", features = ["derive"] }
+clap = { version = "4.5.18", features = ["derive", "env"] }
 env_logger = "0.11.5"
 log = { version = "0.4.22", features = ["release_max_level_info"] }
-libafl = { path = "../LibAFL/libafl" }
-libafl_bolts = { path = "../LibAFL/libafl_bolts" }
-libafl_targets = { path = "../LibAFL/libafl_targets" }
-libafl_qemu = { path = "../LibAFL/libafl_qemu" , features = [ "riscv64", "systemmode" ], default-features = false } 
+libafl = { path = "../LibAFL/crates/libafl" }
+# stable_anymap: metadata is keyed by type name (not TypeId), so .metadata files can be read by other builds
+libafl_bolts = { path = "../LibAFL/crates/libafl_bolts", features = ["xxh3", "stable_anymap"]}
+libafl_targets = { path = "../LibAFL/crates/libafl_targets" , features = [
+    "sancov_pcguard_hitcounts",
+    "sancov_cmplog",
+    "libfuzzer",
+    "cmplog",
+    "cmplog_extended_instrumentation",
+]}
+libafl_qemu = { path = "../LibAFL/crates/libafl_qemu", features = [ 
+    "riscv64",
+    "systemmode",
+], default-features = false }
+shmem_providers ={ path = "../LibAFL/crates/shmem_providers" }
+fast_rands = { path = "../LibAFL/crates/fast_rands" }
+fdt = { path = "../../dev/fdt"}
+serde_anymap = { version = "0.15.4", features = ["serdeany_autoreg"] }
 cargo-make = "0.37.24"
+serde = "1.0.219" 
+serde_json = "1.0.149"
+serde_yaml = "0.9.34"
+serde-hex = "0.1.0"
+rand = "0.9.1"
+# binwalk = { path = "../../dev/binwalk" }
+slog = "2.7.0"
+slog-term = "2.9.2"
+slog-async = "2.8.0"
+pkg-config = "0.3.32"
+backtrace = { version = "0.3.74", default-features = false } # Used to get the stacktrace in StacktraceObserver
+lockable = "0.2.0"
 
 [build-dependencies]
-libafl_qemu_build = { path = "../LibAFL/libafl_qemu/libafl_qemu_build", version = "0.15.1" }
+libafl_qemu_build = { path = "../LibAFL/crates/libafl_qemu/libafl_qemu_build" }
+cc = { version = "1.1.22", features = ["parallel"] }
+cmake = "0.1.51"
+# symcc_libafl = { path = "../LibAFL/crates/libafl_concolic/symcc_libafl" }
+which = "6.0.3"

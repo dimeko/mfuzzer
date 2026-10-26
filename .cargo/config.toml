@@ -1,0 +1,4 @@
+[env]
+# bindgen (used by libafl_qemu_sys) fails to parse the QEMU headers with the system's default LLVM 18
+LLVM_CONFIG_PATH = "/usr/bin/llvm-config-20"
+LIBCLANG_PATH = "/usr/lib/llvm-20/lib"

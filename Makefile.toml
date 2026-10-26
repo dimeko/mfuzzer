@@ -1,46 +1,163 @@
 [env]
-TARGET_DIR = "harness"
-UBOOT = "../u-boot/u-boot"
+RUNNER_TIMEOUT = "200"
+UBOOT_PATH = { default_value = "../u-boot-original/u-boot" } 
+KERNEL = { default_value = "../u-boot-original/u-boot/u-boot" }
+BUILD_FLAVOUR = { source = "${BUILD_FLAVOUR}", default_value = "debug" }
+CC_COMPILER = "clang-19"
+EVALUATE_INPUT_FILE = { default_value = "" }
+EVALUATE_FIT_OFFSET = { default_value = "" }
+RESULTS_CORPUS =  { default_value = "" }
+RESULTS_LOG_FILE =  { default_value = "" }
 
-[tasks.patch_uboot]
-command = "python3"
+[tasks.activate_patcher_venv]
+command = "source"
 args = [
-  "patch_uboot.py",
+  "./patcher/venv/bin/activate",
 ]
 
+[tasks.patch_uboot_uart]
+# dependencies = ["activate_venv"] 
+command = "./patcher/venv/bin/python3"
+args = [
+  "./patcher/patch_uboot.py",
+  "--fuzzer-target",
+  "uart",
+  "--patch-dir",
+  "./patcher/patches",
+  "--uboot-dir",
+  "${UBOOT_PATH}",
+  "--custom-files",
+  "./patcher/custom-uboot-files"
+]
+
+[tasks.patch_uboot_fit]
+# dependencies = ["activate_venv"] 
+command = "./patcher/venv/bin/python3"
+args = [
+  "./patcher/patch_uboot.py",
+  "--fuzzer-target",
+  "fit",
+  "--patch-dir",
+  "./patcher/patches",
+  "--uboot-dir",
+  "${UBOOT_PATH}",
+  "--custom-files",
+  "./patcher/custom-uboot-files"
+]
+
+
 [tasks.build_uboot]
+# dependencies = ["config_uboot"]
 # dependencies = ["patch_uboot"]
+# first you have to run the necessary commands to generate the configuration
+# make CROSS_COMPILE=riscv64-linux-gnu- qemu-riscv64_defconfig
 command = "make"
 args = [
   "-C",
-  "../u-boot",
-  "HOSTCC=clang-18",
-  "CROSS_COMPILE=riscv64-linux-gnu-",
-  "CC=clang-18"
+  "${UBOOT_PATH}",
+  "HOSTCC=${CC_COMPILER}",
+  "CROSS_COMPILE=riscv64-unknown-linux-gnu-",
+  "CC=${CC_COMPILER}",
+  "GCC_TOOLCHAIN_DIR=/usr/riscv64-linux-gnu/bin/"
 ]
 
 [tasks.build_fuzzer]
 command = "cargo"
 args = [
   "build",
-  # "--features",
-  # "riscv64"
-  # "--target-dir",
-  # ".",
+  "${@}"
 ]
 
 [tasks.build]
 dependencies = ["build_uboot", "build_fuzzer"]
 
-[tasks.fuzz]
-command = "./target/debug/mfuzzer"
+[tasks.fuzz_fit]
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
 args = [
-  # "-serial", "null",
-  "-monitor", "null",
-  "-nographic",
-  "-M",
-  "virt",
-  "-snapshot",
-  "-bios",
-  "../u-boot/u-boot","-S"
+  "--timeout",
+  "${RUNNER_TIMEOUT}",
+  "--log-level",
+  "debug",
+  "fuzz-fit",
+  "--input",
+  "./corpus/fit",
+  "--output",
+  "./results",
+  "--fit-image",
+  "./corpus/linux_image/fit.itb"
 ]
+
+[tasks.fuzz_uart]
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
+args = [
+  "--log-level",
+  "debug",
+  "--timeout",
+  "${RUNNER_TIMEOUT}",
+  "fuzz-uart",
+  "--input",
+  "./corpus/uart",
+  "--output",
+  "./results",
+]
+
+[tasks.evaluate_uart_input]
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
+args = [
+  "--timeout",
+  "${RUNNER_TIMEOUT}",
+  "--log-level",
+  "debug",
+  "evaluate-uart",
+  "--input",
+  "${EVALUATE_INPUT_FILE}"
+]
+
+[tasks.evaluate_fit_input]
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
+args = [
+  "--timeout",
+  "${RUNNER_TIMEOUT}",
+  "--log-level",
+  "debug",
+  "evaluate-fit",
+  "--input",
+  "${EVALUATE_INPUT_FILE}",
+  "--offset",
+  "${EVALUATE_FIT_OFFSET}",
+  "--length",
+  "${EVALUATE_INPUT_LENGTH}",
+  "--fit-image",
+  "./corpus/linux_image/fit.itb"
+]
+
+[tasks.dmp_coverage_map_fit]
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
+args = [
+  "--timeout",
+  "${RUNNER_TIMEOUT}",
+  "--log-level",
+  "debug",
+  "dump-coverage-fit",
+  "--corpus-folder",
+  "${RESULTS_CORPUS}",
+  "--fit-image",
+  "./corpus/linux_image/fit.itb",
+  "--log-file",
+  "${RESULTS_LOG_FILE}",
+]
+
+[tasks.dmp_coverage_map_uart]
+command = "./target/${BUILD_FLAVOUR}/mfuzzer"
+args = [
+  "--timeout",
+  "${RUNNER_TIMEOUT}",
+  "--log-level",
+  "debug",
+  "dump-coverage-uart",
+  "--corpus-folder",
+  "${RESULTS_CORPUS}",
+  "--log-file",
+  "${RESULTS_LOG_FILE}",
+]
+

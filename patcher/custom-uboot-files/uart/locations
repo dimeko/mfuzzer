@@ -1,0 +1,2 @@
+libafl_qemu_wrapper.h:include
+libafl_qemu_wrapper.c:common

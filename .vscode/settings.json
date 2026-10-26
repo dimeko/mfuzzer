@@ -2,7 +2,8 @@
   "files.associations": {
     "afl-mutations.h": "c",
     "*.inc": "cpp",
-    "typeinfo": "cpp"
+    "typeinfo": "cpp",
+    "libafl_qemu.h": "c"
   },
   "C_Cpp_Runner.msvcBatchPath": "",
   "C_Cpp_Runner.cCompilerPath": "gcc",

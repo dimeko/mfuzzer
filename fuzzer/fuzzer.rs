@@ -1086,4 +1086,68 @@ mod tests {
         assert_eq!(testcase.input().as_ref().unwrap().as_ref(), b"ABCDEFGH");
         assert!(testcase.metadata::<FitImageInputOffsetMeta>().is_err());
     }
+
+    #[test]
+    fn requested_field_wins_once() {
+        let fit_image = repo_fit_image();
+        let parent_field = fit_image.get_offs()[0].clone();
+        let requested = fit_image.get_offs()[1].clone();
+        let mut state = state_with_current_testcase(&parent_field);
+        state.add_metadata(RequestedFitOffsetMeta { offset_info: requested.clone() });
+
+        let parent_input = BytesInput::new(b"ABCD".to_vec());
+        assert_eq!(fit_offset_for_execution(&mut state, &fit_image, &parent_input), requested);
+        // Taken out of the state by the execution it was requested for
+        assert!(state.metadata::<RequestedFitOffsetMeta>().is_err());
+        assert_eq!(fit_offset_for_execution(&mut state, &fit_image, &parent_input), parent_field);
+    }
+
+    #[test]
+    fn trims_to_empty_field_and_empty_input() {
+        assert!(trim_to_field(b"ABCD", &OffsetInfo { length: 0, ..NAME_OFF }).is_empty());
+        assert!(trim_to_field(b"", &NAME_OFF).is_empty());
+        assert_eq!(trim_to_field(b"ABCD", &NAME_OFF), b"ABCD");
+    }
+
+    #[test]
+    fn no_execution_info_without_a_last_execution() {
+        let mut state = NopState::<BytesInput>::new();
+        let mut testcase = Testcase::new(BytesInput::new(b"A".to_vec()));
+        Feedback::<(), BytesInput, (), _>::append_metadata(&mut ExecutionInfoFeedback, &mut state, &mut (), &(), &mut testcase).unwrap();
+        assert!(testcase.metadata::<ExecutionInfoMeta>().is_err());
+    }
+
+    #[test]
+    fn breakpoint_address_is_stored_as_hex() {
+        let json = serde_json::to_value(execution_info("do_reset", 1)).unwrap();
+        assert_eq!(json["breakpoint"]["address"], "0x0000000080201234");
+        let info: ExecutionInfo = serde_json::from_str(&json.to_string()).unwrap();
+        assert_eq!(info, execution_info("do_reset", 1));
+    }
+
+    #[test]
+    fn loads_uart_corpus_and_skips_orphan_metadata() {
+        let dir = std::env::temp_dir().join(format!("mfuzzer-uart-corpus-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut corpus = InMemoryOnDiskCorpus::<BytesInput>::new(&dir).unwrap();
+        // A UART testcase: no FIT field
+        let mut testcase = Testcase::new(BytesInput::new(b"help".to_vec()));
+        testcase.add_metadata(ExecutionInfoMeta { info: execution_info("do_reset", 1) });
+        corpus.add(testcase).unwrap();
+        // Metadata whose input file is gone, a file that is not metadata and unparsable metadata
+        fs::write(dir.join(".deleted_input.metadata"), "{}").unwrap();
+        fs::write(dir.join("notes.txt"), "not a testcase").unwrap();
+        fs::write(dir.join("broken"), "x").unwrap();
+        fs::write(dir.join(".broken.metadata"), "not json").unwrap();
+
+        let discard = Logger::root(slog::Discard, slog::o!());
+        let mfuzzer = MFuzzer::new(discard.clone(), discard, 0, PathBuf::new(), BreakpointSet::default());
+        let loaded = mfuzzer._load_campaign_corpus(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].input().as_ref().unwrap().as_ref(), b"help");
+        assert!(loaded[0].metadata::<FitImageInputOffsetMeta>().is_err());
+        assert_eq!(loaded[0].metadata::<ExecutionInfoMeta>().unwrap().info, execution_info("do_reset", 1));
+    }
 }

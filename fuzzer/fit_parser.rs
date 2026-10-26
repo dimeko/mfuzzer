@@ -142,4 +142,49 @@ mod tests {
         assert!(fields.iter().any(|f| f.node_name == "kernel" && f.node_type == NodeType::Node));
         assert!(fields.windows(2).all(|w| w[0].offset < w[1].offset));
     }
+
+    fn be_u32(bytes: &[u8], offset: usize) -> usize {
+        u32::from_be_bytes(bytes[offset..][..FDT_CELL_SIZE].try_into().unwrap()) as usize
+    }
+
+    #[test]
+    fn property_len_and_nameoff_fields_describe_their_property() {
+        let bytes = repo_fit_image();
+        let fields = FitImage::new(&bytes).unwrap().get_offs().to_vec();
+        // off_dt_strings, from the FDT header
+        let strings_block = be_u32(&bytes, 12);
+
+        for field in &fields {
+            match field.node_type {
+                NodeType::PropertyLength => {
+                    // Empty values are not fields, so only a non zero len has a value field right after nameoff
+                    let len = be_u32(&bytes, field.offset);
+                    let value = fields.iter().find(|f| f.node_type == NodeType::PropertyValue && f.offset == field.offset + 2 * FDT_CELL_SIZE);
+                    assert_eq!(value.map_or(0, |v| v.length), len, "{field:?}");
+                }
+                NodeType::PropertyNameOff => {
+                    let name = &bytes[strings_block + be_u32(&bytes, field.offset)..];
+                    let name = &name[..name.iter().position(|b| *b == 0).unwrap()];
+                    assert_eq!(name, field.prop_name.as_bytes(), "{field:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn fields_stay_inside_the_image() {
+        let bytes = repo_fit_image();
+        for field in FitImage::new(&bytes).unwrap().get_offs() {
+            assert!(field.length > 0 && field.offset + field.length <= bytes.len(), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_bytes_that_are_not_an_fdt() {
+        assert!(FitImage::new(b"not a FIT image").is_err());
+        let mut bytes = repo_fit_image();
+        bytes[0] ^= 0xff;
+        assert!(FitImage::new(&bytes).is_err());
+    }
 }

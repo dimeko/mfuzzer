@@ -9,7 +9,7 @@ use slog::Logger;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::fs::{self, File};
+use std::fs;
 use slog::{warn};
 use serde::{Serialize, Deserialize};
 use serde::de::DeserializeOwned;
@@ -20,7 +20,7 @@ use libafl::corpus::{CorpusId, HasCurrentCorpusId, InMemoryCorpus, OnDiskCorpus,
 use libafl::events::{EventConfig, Launcher, LlmpRestartingEventManager, NopEventManager, SimpleEventManager};
 use libafl::monitors::{MultiMonitor, SimpleMonitor};
 use libafl_bolts::core_affinity::Cores;
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use core::time::Duration;
 use libafl::executors::{ShadowExecutor};
 use libafl::mutators::{HavocScheduledMutator, I2SRandReplaceBinonly};
@@ -91,6 +91,7 @@ const BROKER_PORT: u16 = 1336;
 use libafl_targets::{MAX_EDGES_FOUND};
 
 use crate::config::BreakpointSet;
+use crate::FitImages;
 use crate::fit_parser::{self, FitImage, OffsetInfo};
 // use crate::mutator::RandBytesMutator;
 
@@ -457,12 +458,6 @@ fn resolve_uboot_symbol(elf: &EasyElf, name: &str, reloc_offset: GuestAddr) -> G
 pub struct MFuzzer {
     slog: Logger,
     flog: Logger,
-    input: PathBuf,
-    output: PathBuf,
-    fit_image: PathBuf,
-    kernel_image: PathBuf,
-    fdt_image: PathBuf,
-    input_to_evaluate: PathBuf,
     timeout: u64,
     /// The U-Boot ELF, booted with -bios and used to resolve symbols
     kernel: PathBuf,
@@ -478,142 +473,10 @@ pub struct MFuzzer {
 // type MState = StdState<InMemoryOnDiskCorpus<BytesInput>, BytesInput, StdRand, InMemoryOnDiskCorpus<BytesInput>>;
 
 impl MFuzzer {
-    // -------------------------------------------------------------------------------------------
-    pub fn new_fit_fuzzer(
-        sl: Logger,
-        fl: Logger,
-        output: PathBuf,
-        input: PathBuf,
-        fit_image: PathBuf,
-        kernel_image: PathBuf,
-        fdt_image: PathBuf,
-        timeout: u64,
-        kernel: PathBuf,
-        breakpoints: BreakpointSet
-    ) -> MFuzzer {
+    pub fn new(slog: Logger, flog: Logger, timeout: u64, kernel: PathBuf, breakpoints: BreakpointSet) -> MFuzzer {
         Self {
-            slog: sl,
-            flog: fl,
-            input,
-            output,
-            fit_image,
-            kernel_image,
-            fdt_image,
-            input_to_evaluate: PathBuf::new(),
-            timeout,
-            kernel,
-            ok_breakpoints: HashMap::new(),
-            crash_breakpoints: HashMap::new(),
-            breakpoints,
-            reloc_offset: 0
-        }
-    }
-
-    pub fn new_uart_fuzzer(sl: Logger, fl: Logger, output: PathBuf, input: PathBuf, timeout: u64, kernel: PathBuf, breakpoints: BreakpointSet) -> MFuzzer {
-        Self {
-            slog: sl,
-            flog: fl,
-            input,
-            output,
-            fit_image: PathBuf::new(),
-            kernel_image: PathBuf::new(),
-            fdt_image: PathBuf::new(),
-            input_to_evaluate: PathBuf::new(),
-            timeout,
-            kernel,
-            ok_breakpoints: HashMap::new(),
-            crash_breakpoints: HashMap::new(),
-            breakpoints,
-            reloc_offset: 0
-        }
-    }
-
-    pub fn new_evaluate_uart_input(sl: Logger, fl: Logger, input_to_evaluate: PathBuf, timeout: u64, kernel: PathBuf, breakpoints: BreakpointSet) -> MFuzzer {
-        Self {
-            slog: sl,
-            flog: fl,
-            input: PathBuf::new(),
-            output: PathBuf::new(),
-            fit_image: PathBuf::new(),
-            kernel_image: PathBuf::new(),
-            fdt_image: PathBuf::new(),
-            input_to_evaluate,
-            timeout,
-            kernel,
-            ok_breakpoints: HashMap::new(),
-            crash_breakpoints: HashMap::new(),
-            breakpoints,
-            reloc_offset: 0
-        }
-    }
-
-    pub fn new_evaluate_fit_input(
-        sl: Logger,
-        fl: Logger,
-        input_to_evaluate: PathBuf,
-        fit_image: PathBuf,
-        kernel_image: PathBuf,
-        fdt_image: PathBuf,
-        timeout: u64,
-        kernel: PathBuf,
-        breakpoints: BreakpointSet
-    ) -> MFuzzer {
-        Self {
-            slog: sl,
-            flog: fl,
-            input: PathBuf::new(),
-            output: PathBuf::new(),
-            fit_image,
-            kernel_image,
-            fdt_image,
-            input_to_evaluate,
-            timeout,
-            kernel,
-            ok_breakpoints: HashMap::new(),
-            crash_breakpoints: HashMap::new(),
-            breakpoints,
-            reloc_offset: 0
-        }
-    }
-
-    pub fn new_coverage_dump_fit(
-        sl: Logger,
-        fl: Logger,
-        fit_image: PathBuf,
-        kernel_image: PathBuf,
-        fdt_image: PathBuf,
-        timeout: u64,
-        kernel: PathBuf,
-        breakpoints: BreakpointSet
-    ) -> MFuzzer {
-        Self {
-            slog: sl,
-            flog: fl,
-            input: PathBuf::new(),
-            output: PathBuf::new(),
-            fit_image,
-            kernel_image,
-            fdt_image,
-            input_to_evaluate: PathBuf::new(),
-            timeout,
-            kernel,
-            ok_breakpoints: HashMap::new(),
-            crash_breakpoints: HashMap::new(),
-            breakpoints,
-            reloc_offset: 0
-        }
-    }
-
-    pub fn new_coverage_dump_uart(sl: Logger, fl: Logger, timeout: u64, kernel: PathBuf, breakpoints: BreakpointSet) -> MFuzzer {
-        Self {
-            slog: sl,
-            flog: fl,
-            input: PathBuf::new(),
-            output: PathBuf::new(),
-            fit_image: PathBuf::new(),
-            kernel_image: PathBuf::new(),
-            fdt_image: PathBuf::new(),
-            input_to_evaluate: PathBuf::new(),
+            slog,
+            flog,
             timeout,
             kernel,
             ok_breakpoints: HashMap::new(),
@@ -626,17 +489,16 @@ impl MFuzzer {
 
     /// Load the FIT image to BOOTM_FIT_IMAGE_ADDR and the data of every image of it that is stored outside of the FIT
     /// (see [`EXTERNAL_DATA_FILES`]) to BOOTM_FIT_IMAGE_ADDR + its `data-position`, where U-Boot reads it from.
-    /// A FIT with all its data embedded is loaded as is. Returns the FIT image
-    fn _load_fit_image_with_external_data(&self, qemu: Qemu) -> Vec<u8> {
-        let fit_image_buff = fs::read(&self.fit_image)
-            .unwrap_or_else(|e| panic!("Could not read the FIT image {}: {e}", self.fit_image.display()));
-        let kernel_image_buff = fs::read(&self.kernel_image)
-            .unwrap_or_else(|e| panic!("Could not read the Kernel image {}: {e}", self.kernel_image.display()));
-        let fdt_image_buff = fs::read(&self.fdt_image)
-            .unwrap_or_else(|e| panic!("Could not read the FDT image {}: {e}", self.fdt_image.display()));
+    /// A FIT with all its data embedded is loaded as is (no kernel/fdt image given). Returns the FIT image
+    fn _load_fit_image_with_external_data(&self, qemu: Qemu, images: &FitImages) -> Vec<u8> {
+        let read = |path: &Path| fs::read(path).unwrap_or_else(|e| panic!("Could not read {}: {e}", path.display()));
+        let fit_image_buff = read(&images.fit_image);
         qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
-        qemu.write_mem(BOOTM_KERNEL_IMAGE_ADDR, kernel_image_buff.as_slice()).unwrap();
-        qemu.write_mem(BOOTM_FDT_IMAGE_ADDR, fdt_image_buff.as_slice()).unwrap();
+        for (path, address) in [(&images.kernel_image, BOOTM_KERNEL_IMAGE_ADDR), (&images.fdt_image, BOOTM_FDT_IMAGE_ADDR)] {
+            if let Some(path) = path {
+                qemu.write_mem(address, read(path).as_slice()).unwrap();
+            }
+        }
 
         // let external = fit_parser::external_data(&fit_image_buff).expect("Could not parse the FIT image");
         // let files_dir = self.fit_image.parent().unwrap_or(Path::new("."));
@@ -658,10 +520,10 @@ impl MFuzzer {
         fit_image_buff
     }
 
-    fn _remove_old_output(&self) {
+    fn _remove_old_output(&self, output: &Path) {
         // Configure the filesystem (files and folders)
         info!(self.flog, "Removing previous objectives directory"); 
-        let _ = fs::remove_dir_all(self.output.clone()).or_else(|err: io::Error| {
+        let _ = fs::remove_dir_all(output).or_else(|err: io::Error| {
             warn!(self.flog, "Error removing output dir: {:?}", err);
             Err("no worries")
         });
@@ -811,11 +673,10 @@ impl MFuzzer {
 
     // ------------------------------------------------------------------------------- End of util functions -------------------------------------------------------------------------------
 
-    pub fn evaluate_uart_input(&mut self) {
+    pub fn evaluate_uart_input(&mut self, input_to_evaluate: &Path) {
         info!(self.flog, "Evaluate U-BOOT UART input"); 
         // ----------------------------------------------------
         let timeout = Duration::from_millis(self.timeout);
-        let input_to_evaluate = PathBuf::from(self.input_to_evaluate.clone());
 
         let mut elf_buffer = Vec::new();
         let elf = EasyElf::from_file(
@@ -896,7 +757,7 @@ impl MFuzzer {
             
         executor.break_on_timeout();
 
-        let  _ = match fs::OpenOptions::new().read(true).open(input_to_evaluate.clone()) {
+        let  _ = match fs::OpenOptions::new().read(true).open(input_to_evaluate) {
             Ok(mut input_file) => {
                 let mut input_bytes: Vec<_> = vec![];
                 input_file.read_to_end(&mut input_bytes).unwrap();
@@ -909,7 +770,7 @@ impl MFuzzer {
     }
 
     // -------------------------------------------------------------------------------------------
-    pub fn fuzz_uart(&mut self) {
+    pub fn fuzz_uart(&mut self, input: &Path, output: &Path) {
         info!(self.flog, "Fuzzing U-BOOT UART parser"); 
         // ----------------------------------------------------
         // Prepare the files and folders that will be needed later
@@ -918,7 +779,7 @@ impl MFuzzer {
         info!(self.flog, "Timeout @ {_to:?}");
         let cores = Cores::from_cmdline("0").unwrap();
         // ----------------------------------------------------
-        self._remove_old_output();
+        self._remove_old_output(output);
         let shm_provider = unix_shmem::UnixShMemProvider::new().expect("Failed to init shared memory");
 
         // ----------------------------------------------------
@@ -1019,10 +880,8 @@ impl MFuzzer {
                 }
             };
            
-            let mut corpus_dir = self.output.clone();
-            corpus_dir.push("corpus");
-            let mut crashes_dir = self.output.clone();
-            crashes_dir.push("crashes");
+            let corpus_dir = output.join("corpus");
+            let crashes_dir = output.join("crashes");
             // The execution estate
             let mut state = StdState::new(
                 // RNG
@@ -1091,7 +950,7 @@ impl MFuzzer {
 
             if state.must_load_initial_inputs() {
                 state
-                    .load_initial_inputs(&mut fuzzer, &mut shadow_executor, &mut mgr, &[self.input.clone()])
+                    .load_initial_inputs(&mut fuzzer, &mut shadow_executor, &mut mgr, &[input.to_path_buf()])
                     .unwrap_or_else(|_| {
                         println!("Failed to load initial corpus.");
                         process::exit(0);
@@ -1122,14 +981,11 @@ impl MFuzzer {
         }
     }
 
-    pub fn coverage_dump_uart(&mut self, corpus_dir_input: PathBuf) {
+    pub fn coverage_dump_uart(&mut self, corpus_dir: &Path) {
         info!(self.flog, "Dump U-BOOT UART coverage");
 
         let timeout = Duration::from_millis(self.timeout);
-        let corpus_dir = corpus_dir_input.clone();
         // ----------------------------------------------------
-
-        self._remove_old_output();
 
         // Load the U-BOOT binary
         let mut elf_buffer = Vec::new();
@@ -1157,7 +1013,7 @@ impl MFuzzer {
         .unwrap();
 
         // --------------------------------------------------------------------------------- Load inputs into fuzzer memory
-        for testcase in self._load_campaign_corpus(&corpus_dir) {
+        for testcase in self._load_campaign_corpus(corpus_dir) {
             state.corpus_mut().add(testcase).unwrap();
         }
         // -----------------------------------------------------------------------------------------------------------------
@@ -1277,11 +1133,10 @@ impl MFuzzer {
         testcases
     }
 
-    pub fn coverage_dump_fit(&mut self, corpus_dir_input: PathBuf) {
+    pub fn coverage_dump_fit(&mut self, images: &FitImages, corpus_dir: &Path) {
         info!(self.flog, "Dump U-BOOT FIT coverage");
 
         let timeout = Duration::from_millis(self.timeout);
-        let corpus_dir = corpus_dir_input.clone();
 
 
         let mut feedback = ();
@@ -1297,19 +1152,12 @@ impl MFuzzer {
         )
         .unwrap();
 
-        for testcase in self._load_campaign_corpus(&corpus_dir) {
+        for testcase in self._load_campaign_corpus(corpus_dir) {
             state.corpus_mut().add(testcase).unwrap();
         }
         state.add_metadata(ReplayRestarterMetadata::new());
         let mut fuzzer = StdFuzzer::new(QueueScheduler::new(), feedback, objective);
         
-        // Load the image in the emulator memory
-        info!(self.flog, "Loading FIT image");
-        let ftbfs = File::open(self.fit_image.clone()).unwrap();
-        let mut fit_image_buff: Vec<u8> = Vec::new();
-        let mut buf_reads = BufReader::new(ftbfs);
-        buf_reads.read_to_end(&mut fit_image_buff).unwrap();
-
         let mut edges_observer = create_edges_observer();
         // Modules to be laoded in the emulator
         let emulator_modules = tuple_list!(
@@ -1326,7 +1174,7 @@ impl MFuzzer {
         self._qemu_break_on_symbol(qemu, "do_bootm");
 
         info!(self.flog, "Loading FIT image to emulator");
-        qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
+        let fit_image_buff = self._load_fit_image_with_external_data(qemu, images);
         let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
 
         let snap = qemu.create_fast_snapshot(true);
@@ -1380,13 +1228,13 @@ impl MFuzzer {
     }
 
     // -------------------------------------------------------------------------------------------
-    pub fn fuzz_fit_image(&mut self) {   
+    pub fn fuzz_fit_image(&mut self, images: &FitImages, input: &Path, output: &Path) {
         info!(self.flog, "Fuzzing U-BOOT FIT"); 
         // ---------------------------------------------------------------
         let timeout = Duration::from_millis(self.timeout);
         let cores = Cores::from_cmdline("1").unwrap();
         // ---------------------------------------------------------------
-        self._remove_old_output();
+        self._remove_old_output(output);
 
         let start_time = Instant::now();
         // Create the execution client
@@ -1434,7 +1282,7 @@ impl MFuzzer {
             self._qemu_break_on_symbol(qemu, "do_bootm");
             // -----------------------------------------------------------------------------------------
             // Load the image, and the data of its external images (kernel, fdt), in the emulator memory
-            let fit_image_buff = self._load_fit_image_with_external_data(qemu);
+            let fit_image_buff = self._load_fit_image_with_external_data(qemu, images);
             // Parse the node offsets once. Every execution picks a random one of them to insert its input at
             let fit_image: FitImage = FitImage::new(&fit_image_buff).expect("Could not parse the FIT image");
             info!(self.flog, "FIT image node offsets: {:x?}", fit_image.get_offs());
@@ -1466,10 +1314,8 @@ impl MFuzzer {
                 }
             };
 
-            let mut corpus_dir = self.output.clone();
-            corpus_dir.push("corpus");
-            let mut crashes_dir = self.output.clone();
-            crashes_dir.push("crashes");
+            let corpus_dir = output.join("corpus");
+            let crashes_dir = output.join("crashes");
             // If not restarting, create a State from scratch
             let mut state = StdState::new(
                     // RNG
@@ -1537,7 +1383,7 @@ impl MFuzzer {
 
             if state.must_load_initial_inputs() {
                 state
-                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &[self.input.clone()])
+                    .load_initial_inputs(&mut fuzzer, &mut executor, &mut mgr, &[input.to_path_buf()])
                     .unwrap_or_else(|_| {
                         process::abort();
                     });
@@ -1567,9 +1413,8 @@ impl MFuzzer {
     }
 
 
-    pub fn evaluate_fit_input(&mut self, offset: usize, legnth: usize) {
+    pub fn evaluate_fit_input(&mut self, images: &FitImages, input_to_evaluate: &Path, offset: usize, legnth: usize) {
         let timeout = Duration::from_millis(self.timeout);
-        let input_to_evaluate = PathBuf::from(self.input_to_evaluate.clone());
 
         // --------------------------------------------------------------------------------------------------------
         let mut emu_edges_observer = create_edges_observer();
@@ -1586,14 +1431,8 @@ impl MFuzzer {
         
         self._qemu_break_on_symbol(qemu, "do_bootm");
         // -----------------------------------------------------------------------------------------
-        // Load the image in the emulator memory
-        let ftbfs = File::open(self.fit_image.clone()).unwrap();
-        let mut fit_image_buff: Vec<u8> = Vec::new();
-        let mut buf_reads = BufReader::new(ftbfs);
-        buf_reads.read_to_end(&mut fit_image_buff).unwrap();
-
         info!(self.flog, "Loading FIT image to emulator");
-        qemu.write_mem(BOOTM_FIT_IMAGE_ADDR, fit_image_buff.as_slice()).unwrap();
+        let fit_image_buff = self._load_fit_image_with_external_data(qemu, images);
         info!(self.flog, "Loading FIT image node offsets");
         let fit_image: FitImage = FitImage::new(&fit_image_buff).unwrap();
         // The field to write the input to. Its kind comes from the parsed FIT image
@@ -1653,7 +1492,7 @@ impl MFuzzer {
             
         executor.break_on_timeout();
         
-        let  _ = match fs::OpenOptions::new().read(true).open(input_to_evaluate.clone()) {
+        let  _ = match fs::OpenOptions::new().read(true).open(input_to_evaluate) {
             Ok(mut input_file) => {
                 let mut input_bytes: Vec<_> = vec![];
                 input_file.read_to_end(&mut input_bytes).unwrap();
@@ -1732,7 +1571,7 @@ mod tests {
         }
 
         let discard = Logger::root(slog::Discard, slog::o!());
-        let mfuzzer = MFuzzer::new_coverage_dump_fit(discard.clone(), discard, PathBuf::new(), PathBuf::new(), PathBuf::new(), 0, PathBuf::new(),BreakpointSet::default());
+        let mfuzzer = MFuzzer::new(discard.clone(), discard, 0, PathBuf::new(), BreakpointSet::default());
         let mut loaded: Vec<(OffsetInfo, ExecutionInfo)> = mfuzzer._load_campaign_corpus(&dir).into_iter().map(|tc| {
             assert_eq!(tc.input().as_ref().unwrap().as_ref(), b"ABCD");
             (tc.metadata::<FitImageInputOffsetMeta>().unwrap().offset_info.clone(), tc.metadata::<ExecutionInfoMeta>().unwrap().info.clone())

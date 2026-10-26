@@ -52,116 +52,80 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Run FIT image fuzzer
-    FuzzFIT(FuzzFIT),
+    FuzzFIT {
+        #[command(flatten)]
+        fit: FitImages,
+        /// The initial corpus directory
+        #[arg(short, long)]
+        input: PathBuf,
+        /// The output directory
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 
     /// Run UART fuzzer
-    FuzzUART(FuzzUART),
+    FuzzUART {
+        /// The initial corpus directory
+        #[arg(short, long)]
+        input: PathBuf,
+        /// The output directory
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 
     /// Evaluate one input on UART
-    EvaluateUART(EvaluateUART),
+    EvaluateUART {
+        /// Input file path to evaluate
+        #[arg(short, long)]
+        input: PathBuf,
+    },
 
     /// Evaluate one input on FIt parser
-    EvaluateFIT(EvaluateFIT),
+    EvaluateFIT {
+        #[command(flatten)]
+        fit: FitImages,
+        /// Input file path to evaluate
+        #[arg(short, long)]
+        input: PathBuf,
+        /// FIT image offset to set input to
+        #[arg(short, long)]
+        offset: usize,
+        /// FIT image input length to set input to
+        #[arg(short, long)]
+        length: usize,
+    },
 
     /// Dump coverage map of FIT tests
-    DumpCoverageFIT(DumpCoverageFIT),
+    DumpCoverageFIT {
+        #[command(flatten)]
+        fit: FitImages,
+        /// The folder containing the corpus files
+        #[arg(short, long)]
+        corpus_folder: PathBuf,
+    },
 
     /// Dump coverage map of UART tests
-    DumpCoverageUART(DumpCoverageUART),
+    DumpCoverageUART {
+        /// The folder containing the corpus files
+        #[arg(short, long)]
+        corpus_folder: PathBuf,
+    },
 }
 
-#[derive(Args)] 
-struct FuzzFIT {
+/// The images loaded to the emulator by the FIT commands
+#[derive(Args)]
+pub struct FitImages {
     /// The FIT image to load to the emulator
-    #[arg(long, required=false)]
-    fit_image: PathBuf,
+    #[arg(long)]
+    pub fit_image: PathBuf,
 
-    /// The Kernel image to load to the emulator
-    #[arg(short, long, required=false)]
-    kernel_image: PathBuf,
+    /// The Kernel image to load to the emulator, for a FIT with external data
+    #[arg(short, long)]
+    pub kernel_image: Option<PathBuf>,
 
-    /// The FDT image to load to the emulator
-    #[arg(long, required=false)]
-    fdt_image: PathBuf,
-
-    /// The initial corpus directory
-    #[arg(short, long, required=true)]
-    input: PathBuf,
-
-    /// The output directory
-    #[arg(short, long, required=true)]
-    output: PathBuf,
-}
-
-#[derive(Args)]
-struct FuzzUART {
-    /// The initial corpus directory
-    #[arg(short, long, required=true)]
-    input: PathBuf,
-
-    /// The output directory
-    #[arg(short, long, required=true)]
-    output: PathBuf,
-}
-
-#[derive(Args)]
-struct EvaluateUART {
-    /// Input file path to evaluate
-    #[arg(short, long, required=true)]
-    input: PathBuf
-}
-
-#[derive(Args)]
-struct EvaluateFIT {
-    /// The FIT image to load to the emulator
-    #[arg(long, required=false)]
-    fit_image: PathBuf,
-
-    /// The Kernel image to load to the emulator
-    #[arg(short, long, required=false)]
-    kernel_image: PathBuf,
-
-    /// The FDT image to load to the emulator
-    #[arg(long, required=false)]
-    fdt_image: PathBuf,
-
-    /// Input file path to evaluate
-    #[arg(short, long, required=true)]
-    input: PathBuf,
-
-    /// FIT image offset to set input to
-    #[arg(short, long, required=true)]
-    offset: usize,
-
-    /// FIT image input length to set input to
-    #[arg(short, long, required=true)]
-    length: usize
-}
-
-#[derive(Args)]
-struct DumpCoverageFIT {
-    /// The FIT image to load to the emulator
-    #[arg(long, required=false)]
-    fit_image: PathBuf,
-
-    /// The Kernel image to load to the emulator
-    #[arg(short, long, required=false)]
-    kernel_image: PathBuf,
-
-    /// The FDT image to load to the emulator
-    #[arg(long, required=false)]
-    fdt_image: PathBuf,
-
-    /// The folder containing the corpus files
-    #[arg(short, long, required=true)]
-    corpus_folder: PathBuf,
-}
-
-#[derive(Args)]
-struct DumpCoverageUART {
-    /// The folder containing the corpus files
-    #[arg(short, long, required=true)]
-    corpus_folder: PathBuf,
+    /// The FDT image to load to the emulator, for a FIT with external data
+    #[arg(long)]
+    pub fdt_image: Option<PathBuf>,
 }
 
 /// Create the file logger for the fuzzer
@@ -202,83 +166,14 @@ pub fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let breakpoints = config.breakpoints;
-    match &cli.command {
-        Commands::FuzzFIT(_args) => {
-            let mut mfuzzer = fuzzer::MFuzzer::new_fit_fuzzer(
-                slogger, 
-                flogger,
-                _args.output.clone(),
-                _args.input.clone(),
-                _args.fit_image.clone(),
-                _args.kernel_image.clone(),
-                _args.fdt_image.clone(),
-                cli.timeout.clone(),
-                cli.kernel.clone(),
-                breakpoints.fuzz_fit
-                
-            );
-            mfuzzer.fuzz_fit_image();
-        },
-        Commands::FuzzUART(_args) => {
-            let mut mfuzzer = fuzzer::MFuzzer::new_uart_fuzzer(
-                slogger, 
-                flogger,
-                _args.output.clone(),
-                _args.input.clone(),
-                cli.timeout.clone(),
-                cli.kernel.clone(),
-                breakpoints.fuzz_uart
-            );
-            mfuzzer.fuzz_uart();
-        },
-        Commands::EvaluateUART(_args) => {
-            let mut mfuzzer = fuzzer::MFuzzer::new_evaluate_uart_input(
-                slogger, 
-                flogger,
-                _args.input.clone(),
-                cli.timeout.clone(),
-                cli.kernel.clone(),
-                breakpoints.evaluate_uart
-            );
-            mfuzzer.evaluate_uart_input();
-        },
-        Commands::EvaluateFIT(_args) => {
-            let mut mfuzzer = fuzzer::MFuzzer::new_evaluate_fit_input(
-                slogger, 
-                flogger,
-                _args.input.clone(),
-                _args.fit_image.clone(),
-                _args.kernel_image.clone(),
-                _args.fdt_image.clone(),
-                cli.timeout.clone(),
-                cli.kernel.clone(),
-                breakpoints.evaluate_fit
-            );
-            mfuzzer.evaluate_fit_input(_args.offset.clone(), _args.length.clone());
-        },
-        Commands::DumpCoverageFIT(_args) => {
-            let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_fit(
-                slogger, 
-                flogger,
-                _args.fit_image.clone(),
-                _args.kernel_image.clone(),
-                _args.fdt_image.clone(),
-                cli.timeout.clone(),
-                cli.kernel.clone(),
-                breakpoints.dump_coverage_fit
-            );
-            mfuzzer.coverage_dump_fit(_args.corpus_folder.clone());
-        },
-        Commands::DumpCoverageUART(_args) => {
-            let mut mfuzzer = fuzzer::MFuzzer::new_coverage_dump_uart(
-                slogger, 
-                flogger,
-                cli.timeout.clone(),
-                cli.kernel.clone(),
-                breakpoints.dump_coverage_uart
-            );
-            mfuzzer.coverage_dump_uart(_args.corpus_folder.clone());
-        }
-    };
+    let bp = config.breakpoints;
+    let mfuzzer = |breakpoints| fuzzer::MFuzzer::new(slogger, flogger, cli.timeout, cli.kernel, breakpoints);
+    match cli.command {
+        Commands::FuzzFIT { fit, input, output } => mfuzzer(bp.fuzz_fit).fuzz_fit_image(&fit, &input, &output),
+        Commands::FuzzUART { input, output } => mfuzzer(bp.fuzz_uart).fuzz_uart(&input, &output),
+        Commands::EvaluateUART { input } => mfuzzer(bp.evaluate_uart).evaluate_uart_input(&input),
+        Commands::EvaluateFIT { fit, input, offset, length } => mfuzzer(bp.evaluate_fit).evaluate_fit_input(&fit, &input, offset, length),
+        Commands::DumpCoverageFIT { fit, corpus_folder } => mfuzzer(bp.dump_coverage_fit).coverage_dump_fit(&fit, &corpus_folder),
+        Commands::DumpCoverageUART { corpus_folder } => mfuzzer(bp.dump_coverage_uart).coverage_dump_uart(&corpus_folder),
+    }
 }

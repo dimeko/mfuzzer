@@ -1,56 +1,56 @@
-#### mfuzzer (fuzzing U-Boot)
+## mfuzzer (fuzzing U-Boot)
 
-`mfuzzer` currently uses the `sync_exit` `LibAFL` api. We have instrumented U-Boot (manually) and manage the fuzzing lifecycle through the target application itself.
+`mfuzzer` is a fuzzer dedicated to to fuzzing U-Boot. Currently it is focused on testing the UART and the FIT image parser. Other testing areas of the bootloader can be added in the future.
 
-Ideally we would manage the target with breakpoints set from the fuzzer but U-Boot performs the relocation stage and the symbols are being moved to higher addresses. As a result we find a difficult time in resolving the correct symbol addresses even if we know `relcaddr` and `reloc_offset`.
+The fuzzer is based on LibAFL meaning, the feedback, the executor, the testing harness and of course Qemu, are all part of the [LibAFL](https://github.com/aflplusplus/libafl) universe. The fuzzer is built to fuzz UART and FIT parser with each using a distinct and specialized method.
 
-TODO:
-- (try to) switch to the breakpoints technique, where we are going to set the breakpoints from the fuzzer without having to instrument the target manually.
-- Fuzz commands (bootz, booti, bootm etc)
+Below is the process each technique follows:
 
-#### Build u-boot
+UART: 
+1. Patch the `getchar` U-Boot function which gets input from UART
+2. Build the patched U-Boot.
+3. Run the fuzzer and stop on the breakpoint set on U-Boot's `cli_loop` function.
+4. Load the input in a buffer inside U-Boot, which the patched `getchar` asks for input
+5. Continue U-Boot execution and let it pull bytes from the buffer
+6. Monitor if there are breakpoints hit and report a crash if the `KASan` breakpoint is reached.
+7. Repeat from step 4.
+
+FIT: 
+1. Patch U-Boot with KASan dlmalloc.
+2. Build the patched U-Boot with the autoboot command set to `CONFIG_BOOTCOMMAND=\"bootm 0x90000000\`
+3. Run the fuzzer, stop on the breakpoint set on U-Boot's `do_bootm` function.
+4. Load the FIT, the kernel and fdt images in Qemu's memory.
+5. Continue U-Boot execution and let it execute the boot command.
+6. Monitor if there are breakpoints hit and report a crash if the `KASan` breakpoint is reached.
+7. Repeat from step 4.
+
+#### Patch and build U-Boot
+
+First patch U-Boot with the fuzzer you want.
 ```bash
-make qemu-riscv64_defconfig
-make CC=clang-19 HOSTCC=clang-19 CROSS_COMPILE=riscv64-unknown-linux-gnu- GCC_TOOLCHAIN_DIR=/opt/riscv/bin/
+just patch fit|uart
 ```
+This will pull the latest U-Boot, patch and replace source files
 
-### How to create a dummy image for snapshots
-
-LibAFL/fuzzers/full_system/qemu_baremetal/Justfile: 
-```Makefile
-image: target_dir
-    qemu-img create -f qcow2 {{DUMMY_IMG}} 32M
-```
-
-### UART crash analysis
-
-First crash with havoc mutation log:
-```
-0xb990524713ee443e: "0x90000000", " -> breakpoint address 2147625554 -> kasan_bug_report_breakpoint crash -> result Crash -> execution 105 -> elapsed time 248.036074865s"
-```
-
-Crash file: `cat final-results/uart_2h_mutators:ht/crashes/40248ed57d8a8bf6`
-
-### Commands to reproduce inputs with U-Boot
-
-Patch U-Boot
+Then build:
 ```bash
-UBOOT_PATH=../u-boot-original/u-boot/ just patch uart
+just build-uboot
+# and the fuzzer 
+# just build-fuzzer
 ```
 
-Set the autoboot command to:
-```
-CONFIG_BOOTCOMMAND="?.��	��;;�������N�I	���s���c4�"
-```
+#### Fuzz
 
-The above input, in a KASan patched U-Boot, triggers kasan_bug_report.
-
-Run U-Boot and gdb-multiarch to debug:
+First check the `config.yaml` and configure symbols you want to set breakpoints.
+Then run the fuzzing compaign:
 ```bash
-qemu-system-riscv64 -nographic -M virt -m 1280M -bios u-boot-debug/u-boot -s -S
-``` 
-
-```bash
-cd <u-boot_binary_folder>
-gdb-multiarch -f u-boot -ex "target extended-remote :1234" -ex "b autoboot_command" -ex "b kasan_bug_report" -ex "b done_word"
+just fuzz fit|uart
 ```
+
+#### Coverage plotting
+
+You can plot an entire fuzzing compaign generated corpus using the coverage plotter. 
+```bash
+python3 coverage_plotter/main.py --output-dir <./your_output_dir> results/corpus
+```
+This will create some `.png` files with the coverage progression of the campaign

@@ -15,7 +15,9 @@ config    := env("MFUZZER_CONFIG", "./config.yaml")
 profile   := env("PROFILE", "debug")
 
 bin       := "./target/" + profile + "/mfuzzer"
-fit_image := "./corpus/linux_image/fit.itb"
+fit_image := "./external_image_files/fit.itb"
+kernel_image := "./external_image_files/Image"
+fdt_image := "./external_image_files/qemu-virt.dtb"
 results   := "./results"
 python    := "./patcher/venv/bin/python3"
 
@@ -57,7 +59,8 @@ build: build-uboot build-fuzzer
 [group('run')]
 fuzz target: build-fuzzer
     {{ if target == "fit" { \
-        bin + " " + common + " fuzz-fit --input ./corpus/fit --output " + results + " --fit-image " + fit_image \
+        bin + " " + common + " fuzz-fit --input ./corpus/fit --output " + results + \
+        " --fit-image " + fit_image + " --kernel-image " + kernel_image  + " --fdt-image " + fdt_image  \
     } else if target == "uart" { \
         bin + " " + common + " fuzz-uart --input ./corpus/uart --output " + results \
     } else { error("target must be 'uart' or 'fit'") } }}

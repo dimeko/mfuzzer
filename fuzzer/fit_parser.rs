@@ -111,6 +111,42 @@ impl FitImage {
     }
 }
 
+/// An image of a FIT whose data is not in the FIT (`mkimage -E -p`): it has `data-position` and `data-size`
+/// instead of `data`. U-Boot reads it from (FIT address + `position`), see `fit_image_get_data()` in U-Boot's
+/// `boot/image-fit.c` (the FIT spec calls `data-position` an absolute address, U-Boot does not)
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalData {
+    /// The image node name under `/images`, e.g. "kernel"
+    pub image_name: String,
+    pub position: usize,
+    pub size: usize,
+}
+
+/// The images of the FIT that have external data, in `/images` order
+pub fn external_data(bytes: &[u8]) -> Result<Vec<ExternalData>, FdtError> {
+    let fdt = Fdt::new_unaligned(bytes)?;
+    let Some(images) = fdt.find_node("/images") else {
+        return Ok(Vec::new());
+    };
+    let be_u32 = |value: &[u8]| value.try_into().map(|cell: [u8; FDT_CELL_SIZE]| u32::from_be_bytes(cell) as usize).ok();
+
+    let mut external = Vec::new();
+    for image in images.children() {
+        let (mut position, mut size) = (None, None);
+        for prop in image.properties().iter() {
+            match prop.name {
+                "data-position" => position = be_u32(prop.value),
+                "data-size" => size = be_u32(prop.value),
+                _ => {}
+            }
+        }
+        if let (Some(position), Some(size)) = (position, size) {
+            external.push(ExternalData { image_name: image.name().to_string(), position, size });
+        }
+    }
+    Ok(external)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +177,21 @@ mod tests {
         }
         assert!(fields.iter().any(|f| f.node_name == "kernel" && f.node_type == NodeType::Node));
         assert!(fields.windows(2).all(|w| w[0].offset < w[1].offset));
+    }
+
+    #[test]
+    fn finds_the_external_images() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/external_image_files/fit.itb")).unwrap();
+        let external = external_data(&bytes).unwrap();
+        let names: Vec<&str> = external.iter().map(|e| e.image_name.as_str()).collect();
+        assert_eq!(names, ["kernel", "fdt"]);
+        assert_eq!(external[0].position, 0x1000000);
+        // The fdt follows the kernel (mkimage -E aligns the data to 8 bytes)
+        assert_eq!(external[1].position, (external[0].position + external[0].size).next_multiple_of(8));
+    }
+
+    #[test]
+    fn a_fit_with_embedded_data_has_no_external_images() {
+        assert!(external_data(&repo_fit_image()).unwrap().is_empty());
     }
 }

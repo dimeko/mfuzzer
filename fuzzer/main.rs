@@ -73,8 +73,16 @@ enum Commands {
 #[derive(Args)] 
 struct FuzzFIT {
     /// The FIT image to load to the emulator
-    #[arg(short, long, required=false)]
+    #[arg(long, required=false)]
     fit_image: PathBuf,
+
+    /// The Kernel image to load to the emulator
+    #[arg(short, long, required=false)]
+    kernel_image: PathBuf,
+
+    /// The FDT image to load to the emulator
+    #[arg(long, required=false)]
+    fdt_image: PathBuf,
 
     /// The initial corpus directory
     #[arg(short, long, required=true)]
@@ -106,8 +114,16 @@ struct EvaluateUART {
 #[derive(Args)]
 struct EvaluateFIT {
     /// The FIT image to load to the emulator
-    #[arg(short, long, required=false)]
+    #[arg(long, required=false)]
     fit_image: PathBuf,
+
+    /// The Kernel image to load to the emulator
+    #[arg(short, long, required=false)]
+    kernel_image: PathBuf,
+
+    /// The FDT image to load to the emulator
+    #[arg(long, required=false)]
+    fdt_image: PathBuf,
 
     /// Input file path to evaluate
     #[arg(short, long, required=true)]
@@ -125,8 +141,16 @@ struct EvaluateFIT {
 #[derive(Args)]
 struct DumpCoverageFIT {
     /// The FIT image to load to the emulator
-    #[arg(short, long, required=false)]
+    #[arg(long, required=false)]
     fit_image: PathBuf,
+
+    /// The Kernel image to load to the emulator
+    #[arg(short, long, required=false)]
+    kernel_image: PathBuf,
+
+    /// The FDT image to load to the emulator
+    #[arg(long, required=false)]
+    fdt_image: PathBuf,
 
     /// The folder containing the corpus files
     #[arg(short, long, required=true)]
@@ -187,6 +211,8 @@ pub fn main() {
                 _args.output.clone(),
                 _args.input.clone(),
                 _args.fit_image.clone(),
+                _args.kernel_image.clone(),
+                _args.fdt_image.clone(),
                 cli.timeout.clone(),
                 cli.kernel.clone(),
                 breakpoints.fuzz_fit
@@ -223,6 +249,8 @@ pub fn main() {
                 flogger,
                 _args.input.clone(),
                 _args.fit_image.clone(),
+                _args.kernel_image.clone(),
+                _args.fdt_image.clone(),
                 cli.timeout.clone(),
                 cli.kernel.clone(),
                 breakpoints.evaluate_fit
@@ -234,6 +262,8 @@ pub fn main() {
                 slogger, 
                 flogger,
                 _args.fit_image.clone(),
+                _args.kernel_image.clone(),
+                _args.fdt_image.clone(),
                 cli.timeout.clone(),
                 cli.kernel.clone(),
                 breakpoints.dump_coverage_fit

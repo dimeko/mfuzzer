@@ -120,6 +120,19 @@ breakpoints:
     }
 
     #[test]
+    fn rejects_empty_and_repeated_symbols() {
+        assert!(parse(&VALID.replace("exit_ok: [reset_cpu]", "exit_ok: [\" \"]")).unwrap_err().contains("dump_coverage_fit"));
+        // Listed twice in the same list
+        assert!(parse(&VALID.replace("exit_ok: [reset_cpu]", "exit_ok: [reset_cpu, reset_cpu]")).unwrap_err().contains("more than once"));
+    }
+
+    #[test]
+    fn load_reports_the_config_path() {
+        let path = Path::new("./does/not/exist.yaml");
+        assert!(Config::load(path).unwrap_err().contains("does/not/exist.yaml"));
+    }
+
+    #[test]
     fn repo_config_is_valid() {
         Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config.yaml"))).unwrap();
     }

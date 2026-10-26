@@ -1,0 +1,59 @@
+name: Unit tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The path dependencies of Cargo.toml (../LibAFL, ../../dev/fdt), pinned to the revisions mfuzzer is built with
+  LIBAFL_REV: 70259b66bcbdc322b81ee59e71d83f27e0187c35
+  FDT_REV: 4530d67dd73f786f8737d5a622c9d377ba476da4
+  # .cargo/config.toml points bindgen to LLVM 20
+  LLVM_VERSION: 20
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: thesis/mfuzzer
+    steps:
+      # Same layout as the development machine, so the path dependencies resolve:
+      #   thesis/mfuzzer, thesis/LibAFL, dev/fdt
+      - uses: actions/checkout@v5
+        with:
+          path: thesis/mfuzzer
+      - uses: actions/checkout@v5
+        with:
+          repository: AFLplusplus/LibAFL
+          ref: ${{ env.LIBAFL_REV }}
+          path: thesis/LibAFL
+      - uses: actions/checkout@v5
+        with:
+          repository: dimeko/fdt
+          ref: ${{ env.FDT_REV }}
+          path: dev/fdt
+
+      - name: Install build dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build meson pkg-config python3-venv \
+            libglib2.0-dev libpixman-1-dev
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh "$LLVM_VERSION"
+          sudo apt-get install -y "libclang-$LLVM_VERSION-dev"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # libafl_qemu builds QEMU in its build script, keep it between runs
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: thesis/mfuzzer
+
+      - name: Run unit tests
+        run: cargo test --locked

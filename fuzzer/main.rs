@@ -176,3 +176,34 @@ pub fn main() {
         Commands::DumpCoverageUART { corpus_folder } => mfuzzer(bp.dump_coverage_uart).coverage_dump(None, &corpus_folder),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_evaluate_fit() {
+        let cli = Cli::try_parse_from([
+            "mfuzzer", "--log-level", "debug", "--kernel", "u-boot/u-boot",
+            "evaluate-fit", "--input", "in", "--offset", "16", "--length", "4", "--fit-image", "fit.itb",
+        ]).unwrap();
+        assert_eq!(cli.timeout, 50);
+        assert_eq!(cli.config, PathBuf::from(config::DEFAULT_CONFIG_PATH));
+        let Commands::EvaluateFIT { fit, input, offset, length } = cli.command else { panic!("not evaluate-fit") };
+        assert_eq!((input, offset, length), (PathBuf::from("in"), 16, 4));
+        assert_eq!(fit.fit_image, PathBuf::from("fit.itb"));
+        assert!(fit.kernel_image.is_none() && fit.fdt_image.is_none());
+    }
+
+    #[test]
+    fn fit_commands_require_a_fit_image() {
+        let args = ["mfuzzer", "--log-level", "info", "--kernel", "u-boot", "fuzz-fit", "--input", "in", "--output", "out"];
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}

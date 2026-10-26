@@ -91,7 +91,6 @@ use libafl_targets::{MAX_EDGES_FOUND};
 use crate::config::BreakpointSet;
 use crate::FitImages;
 use crate::fit_parser::{FitImage, OffsetInfo};
-// use crate::mutator::RandBytesMutator;
 
 /// The FIT image field that a testcase was executed at
 #[derive(Debug, Serialize, Deserialize, PartialEq)]

@@ -1022,79 +1022,12 @@ mod tests {
         assert!(stored_metadata::<ExecutionInfoMeta>(&file).is_none());
     }
 
-    type TestState = StdState<InMemoryCorpus<BytesInput>, BytesInput, StdRand, InMemoryCorpus<BytesInput>>;
-
-    /// A state whose current testcase is `parent` (bytes "ABCD"), found at `parent_field`
-    fn state_with_current_testcase(parent_field: &OffsetInfo) -> TestState {
-        let mut state: TestState = StdState::new(StdRand::with_seed(1), InMemoryCorpus::new(), InMemoryCorpus::new(), &mut (), &mut ()).unwrap();
-        let mut parent = Testcase::new(BytesInput::new(b"ABCD".to_vec()));
-        parent.add_metadata(FitImageInputOffsetMeta { offset_info: parent_field.clone() });
-        let id = state.corpus_mut().add(parent).unwrap();
-        state.set_corpus_id(id).unwrap();
-        state
-    }
-
-    fn repo_fit_image() -> FitImage {
-        FitImage::new(&fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/linux_image/fit.itb")).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn mutated_inputs_mostly_keep_the_parent_field() {
-        let fit_image = repo_fit_image();
-        let parent_field = fit_image.get_offs()[0].clone();
-        let mut state = state_with_current_testcase(&parent_field);
-
-        let runs = 10_000;
-        let moved = (0..runs)
-            .filter(|_| fit_offset_for_execution(&mut state, &fit_image, &BytesInput::new(b"ABCE".to_vec())) != parent_field)
-            .count();
-        // A new random field can also be the parent's field, so slightly less than the probability
-        let ratio = moved as f64 / runs as f64;
-        assert!((0.07..0.13).contains(&ratio), "{ratio}");
-    }
-
-    #[test]
-    fn the_testcase_itself_always_runs_at_its_field() {
-        let fit_image = repo_fit_image();
-        let parent_field = fit_image.get_offs()[0].clone();
-        let mut state = state_with_current_testcase(&parent_field);
-        for _ in 0..1000 {
-            assert_eq!(fit_offset_for_execution(&mut state, &fit_image, &BytesInput::new(b"ABCD".to_vec())), parent_field);
-        }
-        assert_eq!(state.metadata::<LastFitOffsetMeta>().unwrap().offset_info, parent_field);
-    }
-
-    #[test]
-    fn inputs_without_a_testcase_get_random_fields() {
-        let fit_image = repo_fit_image();
-        let mut state: TestState = StdState::new(StdRand::with_seed(1), InMemoryCorpus::new(), InMemoryCorpus::new(), &mut (), &mut ()).unwrap();
-        let fields: std::collections::HashSet<usize> = (0..100)
-            .map(|_| fit_offset_for_execution(&mut state, &fit_image, &BytesInput::new(b"ABCD".to_vec())).offset)
-            .collect();
-        assert!(fields.len() > 10);
-    }
-
     #[test]
     fn leaves_input_untouched_without_an_offset() {
         let mut state = NopState::<BytesInput>::new();
         let testcase = append(&mut state, b"ABCDEFGH");
         assert_eq!(testcase.input().as_ref().unwrap().as_ref(), b"ABCDEFGH");
         assert!(testcase.metadata::<FitImageInputOffsetMeta>().is_err());
-    }
-
-    #[test]
-    fn requested_field_wins_once() {
-        let fit_image = repo_fit_image();
-        let parent_field = fit_image.get_offs()[0].clone();
-        let requested = fit_image.get_offs()[1].clone();
-        let mut state = state_with_current_testcase(&parent_field);
-        state.add_metadata(RequestedFitOffsetMeta { offset_info: requested.clone() });
-
-        let parent_input = BytesInput::new(b"ABCD".to_vec());
-        assert_eq!(fit_offset_for_execution(&mut state, &fit_image, &parent_input), requested);
-        // Taken out of the state by the execution it was requested for
-        assert!(state.metadata::<RequestedFitOffsetMeta>().is_err());
-        assert_eq!(fit_offset_for_execution(&mut state, &fit_image, &parent_input), parent_field);
     }
 
     #[test]

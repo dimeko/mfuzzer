@@ -15,9 +15,9 @@ config    := env("MFUZZER_CONFIG", "./config.yaml")
 profile   := env("PROFILE", "debug")
 
 bin       := "./target/" + profile + "/mfuzzer"
-fit_image := "./external_image_files/fit.itb"
-kernel_image := "./external_image_files/Image"
-fdt_image := "./external_image_files/qemu-virt.dtb"
+fit_image := "./fit_image/fit.itb"
+kernel_image := "./fit_image/Image"
+fdt_image := "./fit_image/qemu-virt.dtb"
 results   := "./results"
 python    := "./patcher/venv/bin/python3"
 

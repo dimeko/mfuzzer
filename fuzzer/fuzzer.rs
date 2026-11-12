@@ -399,12 +399,7 @@ where
         .raw_options(format!("-m 1280M -bios {}", kernel.display()))
         .no_graphic(true)
         .snapshot(true)
-        .drives([config::Drive::builder()
-            .interface(config::DriveInterface::None)
-            .format(config::DiskImageFileFormat::Qcow2)
-            .file(format!("./dummy.qcow2"))
-            .build()])
-       .build();
+        .build();
 
     Emulator::builder()
         .qemu_parameters(qemu_config)

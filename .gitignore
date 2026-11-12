@@ -22,3 +22,6 @@ test-bdinfo
 results-crashes-wont-woork
 notebook/
 external_image_files/
+fit_image/Image
+fit_image/*.dtb
+fit_image/*.itb

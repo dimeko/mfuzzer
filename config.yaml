@@ -39,6 +39,7 @@ breakpoints:
   fuzz_fit:
     exit_ok:
       - successful_image_verification_breakpoint
+      - successful_image_hash_breakpoint
       - do_reset
       - reset_cpu
       - bootm_disable_interrupts
@@ -48,6 +49,7 @@ breakpoints:
   evaluate_fit:
     exit_ok:
       - successful_image_verification_breakpoint
+      - successful_image_hash_breakpoint
       - do_reset
       - reset_cpu
       - bootm_disable_interrupts
@@ -57,6 +59,7 @@ breakpoints:
   dump_coverage_fit:
     exit_ok:
       - successful_image_verification_breakpoint
+      - successful_image_hash_breakpoint
       - do_reset
       - reset_cpu
       - bootm_disable_interrupts

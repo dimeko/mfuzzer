@@ -54,3 +54,5 @@ You can plot an entire fuzzing compaign generated corpus using the coverage plot
 python3 coverage_plotter/main.py --output-dir <./your_output_dir> results/corpus
 ```
 This will create some `.png` files with the coverage progression of the campaign
+
+Thesis can be found [here](https://dione.lib.unipi.gr/items/3d305d3b-adc5-44e7-b47d-a7d0e694484e):
